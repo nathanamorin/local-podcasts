@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>E2E Fixture Show</title>
+    <link>http://fixtures/</link>
+    <description>A fixture podcast used by the Playwright e2e tests.</description>
+    <language>en</language>
+    <itunes:author>E2E Author</itunes:author>
+    <item>
+      <title>Fixture Episode One</title>
+      <guid isPermaLink="false">e2e-episode-1</guid>
+      <pubDate>Mon, 01 Jan 2024 10:00:00 +0000</pubDate>
+      <description>The first fixture episode.</description>
+      <enclosure url="http://fixtures/ep1.mp3" length="1000" type="audio/mpeg"/>
+    </item>
+    <item>
+      <title>Fixture Episode Two</title>
+      <guid isPermaLink="false">e2e-episode-2</guid>
+      <pubDate>Mon, 08 Jan 2024 10:00:00 +0000</pubDate>
+      <description>The second fixture episode.</description>
+      <enclosure url="http://fixtures/ep2.mp3" length="1000" type="audio/mpeg"/>
+    </item>
+  </channel>
+</rss>

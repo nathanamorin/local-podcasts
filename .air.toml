@@ -2,7 +2,7 @@ root = "."
 tmp_dir = ".air"
 
 [build]
-  cmd = "go tool swag init -g main.go --output apidocs --parseInternal && go build -o .air/main ."
+  cmd = "go tool swag init -g cmd/server/main.go --output apidocs --parseInternal && go build -o .air/main ./cmd/server"
   bin = ".air/main"
   delay = 500
   exclude_dir = [".air", ".data", "app", "static", "deployment", "docs", "apidocs"]
