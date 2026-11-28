@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile.dev
     ports:
-      - "8080:8080"
+      - "${BACKEND_PORT:-8080}:8080"
     volumes:
       - .:/app
       - .data:/data
@@ -23,7 +23,7 @@ services:
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=local_podcasts
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -34,16 +34,17 @@ services:
     restart: unless-stopped
 
   frontend:
-    image: node:18-alpine
+    image: node:22-alpine
     working_dir: /app
     command: sh -c "npm install && npm start"
     ports:
-      - "3000:3000"
+      - "${FRONTEND_PORT:-3000}:3000"
     volumes:
       - ./app/local-podcasts:/app
       - frontend-node-modules:/app/node_modules
     environment:
       - CHOKIDAR_USEPOLLING=true
+      - WDS_SOCKET_PORT=${FRONTEND_PORT:-3000}
     restart: unless-stopped
 
 volumes:

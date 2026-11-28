@@ -51,3 +51,15 @@ run:
 
 sh:
 	docker run -it -p 8080:8080 -v $(mkfile_dir)/.data:/data local-podcasts sh
+.PHONY: test-ui test-e2e e2e-up e2e-down
+test-ui:
+	cd app/local-podcasts && CI=true npm run test:unit
+
+e2e-up:
+	docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --wait
+
+e2e-down:
+	docker compose -f docker-compose.yml -f docker-compose.e2e.yml down -v
+
+test-e2e: e2e-up
+	cd app/local-podcasts && npx playwright test

@@ -1,0 +1,28 @@
+# Overlay for Playwright e2e tests: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --wait
+services:
+  fixtures:
+    image: nginx:alpine
+    volumes:
+      - ./e2e/fixtures:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/feed.xml >/dev/null"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    depends_on:
+      fixtures:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/podcasts >/dev/null 2>&1 || curl -sf http://localhost:8080/podcasts >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  frontend:
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000 >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 100

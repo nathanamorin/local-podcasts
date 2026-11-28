@@ -1,5 +1,5 @@
 import React from 'react'
-import ReactDOM from 'react-dom'
+import { createRoot } from 'react-dom/client'
 import App from './App'
 import './styles/app.css'
 import { applyTheme } from './pages/misc'
@@ -10,11 +10,10 @@ import * as serviceWorkerRegistration from './serviceWorkerRegistration'
 // Apply a saved light/dark override before first paint.
 applyTheme(safeGet('theme'))
 
-ReactDOM.render(
+createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <App />
-  </React.StrictMode>,
-  document.getElementById('root')
+  </React.StrictMode>
 )
 
 // The precaching service worker (CRA/workbox default) stays "waiting" and

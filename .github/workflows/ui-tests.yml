@@ -1,0 +1,66 @@
+name: UI tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ui-unit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app/local-podcasts
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/local-podcasts/package-lock.json
+      - run: npm ci
+      - run: npm run test:unit
+        env:
+          CI: "true"
+      - run: npm run build
+        env:
+          CI: "true"
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/local-podcasts/package-lock.json
+      - name: Start docker compose stack
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --wait --wait-timeout 900
+      - name: Install Playwright
+        working-directory: app/local-podcasts
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Run e2e tests
+        working-directory: app/local-podcasts
+        run: npm run test:e2e
+        env:
+          CI: "true"
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            app/local-podcasts/playwright-report
+            app/local-podcasts/test-results
+          retention-days: 7
+      - name: Dump compose logs
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color --tail 200
+      - name: Stop stack
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml down -v
