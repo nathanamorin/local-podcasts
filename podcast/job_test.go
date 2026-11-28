@@ -14,8 +14,8 @@ import (
 func TestEnqueueDownloadJob_IsIdempotentWhilePending(t *testing.T) {
 	db := openTestDB(t)
 
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
 
 	var count int64
 	require.NoError(t, db.Model(&Job{}).Where("podcast_id = ? AND episode_id = ? AND type = ?", "pod1", "ep1", JobTypeDownload).Count(&count).Error)
@@ -106,17 +106,19 @@ func TestEnqueueMissingTranscribeJobs(t *testing.T) {
 	assert.Equal(t, 0, enqueued)
 }
 
-func TestClaimJob_ReturnsOldestPendingAndMarksProcessing(t *testing.T) {
+func TestClaimJob_ReturnsNewestEpisodeFirstAndMarksProcessing(t *testing.T) {
 	db := openTestDB(t)
 
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
-	time.Sleep(10 * time.Millisecond)
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep2"))
+	// ep1 is the older episode (lower publish timestamp) but enqueued
+	// first; ep2 is the newer episode enqueued second. The newer episode
+	// should still be claimed first.
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 1000))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep2", 2000))
 
 	job, err := ClaimJob(db, []JobType{JobTypeDownload}, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
-	assert.Equal(t, "ep1", job.EpisodeID)
+	assert.Equal(t, "ep2", job.EpisodeID)
 	assert.Equal(t, JobStatusProcessing, job.Status)
 	assert.Equal(t, "worker-1", job.ClaimedBy)
 	assert.Equal(t, 1, job.Attempts)
@@ -125,7 +127,7 @@ func TestClaimJob_ReturnsOldestPendingAndMarksProcessing(t *testing.T) {
 	job2, err := ClaimJob(db, []JobType{JobTypeDownload}, "worker-2")
 	require.NoError(t, err)
 	require.NotNil(t, job2)
-	assert.Equal(t, "ep2", job2.EpisodeID)
+	assert.Equal(t, "ep1", job2.EpisodeID)
 
 	job3, err := ClaimJob(db, []JobType{JobTypeDownload}, "worker-3")
 	require.NoError(t, err)
@@ -134,7 +136,7 @@ func TestClaimJob_ReturnsOldestPendingAndMarksProcessing(t *testing.T) {
 
 func TestClaimJob_RequeuesStuckJob(t *testing.T) {
 	db := openTestDB(t)
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
 
 	job, err := ClaimJob(db, []JobType{JobTypeDownload}, "worker-1")
 	require.NoError(t, err)
@@ -171,7 +173,7 @@ func TestClaimJob_ConcurrentWorkersNeverDoubleClaim(t *testing.T) {
 
 	const jobs = 40
 	for i := 0; i < jobs; i++ {
-		require.NoError(t, EnqueueDownloadJob(db, "pod1", fmt.Sprintf("ep%d", i)))
+		require.NoError(t, EnqueueDownloadJob(db, "pod1", fmt.Sprintf("ep%d", i), 0))
 	}
 
 	const workers = 8
@@ -215,7 +217,7 @@ func TestCompleteJob_DownloadSuccess_UpdatesEpisodeAndChainsFingerprintJob(t *te
 		require.NoError(t, db.Save(ep).Error)
 	}
 
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
 	job, err := ClaimJob(db, []JobType{JobTypeDownload}, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
@@ -245,7 +247,7 @@ func TestCompleteJob_DownloadSuccess_UpdatesEpisodeAndChainsFingerprintJob(t *te
 
 func TestCompleteJob_FingerprintSuccess_WritesChunksIdempotently(t *testing.T) {
 	db := openTestDB(t)
-	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1", 0))
 	job, err := ClaimJob(db, []JobType{JobTypeFingerprint}, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
@@ -270,7 +272,7 @@ func TestCompleteJob_FingerprintSuccess_WritesChunksIdempotently(t *testing.T) {
 
 	// Re-running fingerprinting for the same episode should replace, not
 	// duplicate, prior chunks (idempotent re-runs / backfill).
-	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1", 0))
 	job2, err := ClaimJob(db, []JobType{JobTypeFingerprint}, "worker-2")
 	require.NoError(t, err)
 	require.NotNil(t, job2)
@@ -285,7 +287,7 @@ func TestCompleteJob_FingerprintSuccess_WritesChunksIdempotently(t *testing.T) {
 
 func TestCompleteJob_FingerprintSuccess_SetsHashBucketAndChainsDetectAdsJob(t *testing.T) {
 	db := openTestDB(t)
-	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep1", 0))
 	job, err := ClaimJob(db, []JobType{JobTypeFingerprint}, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
@@ -305,7 +307,7 @@ func TestCompleteJob_FingerprintSuccess_SetsHashBucketAndChainsDetectAdsJob(t *t
 
 func TestCompleteJob_TranscribeSuccess_UpsertsTranscript(t *testing.T) {
 	db := openTestDB(t)
-	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1", 0))
 	job, err := ClaimJob(db, []JobType{JobTypeTranscribe}, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
@@ -328,7 +330,7 @@ func TestCompleteJob_TranscribeSuccess_UpsertsTranscript(t *testing.T) {
 	// Re-running transcription for the same episode should replace, not
 	// duplicate, the prior row (idempotent re-runs / backfill / model
 	// upgrades).
-	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1", 0))
 	job2, err := ClaimJob(db, []JobType{JobTypeTranscribe}, "worker-2")
 	require.NoError(t, err)
 	require.NotNil(t, job2)
@@ -348,7 +350,7 @@ func TestCompleteJob_TranscribeSuccess_UpsertsTranscript(t *testing.T) {
 
 func TestCompleteJob_DetectAdsSuccess_NeedsNoResultPayload(t *testing.T) {
 	db := openTestDB(t)
-	_, err := enqueueJob(db, JobTypeDetectAds, "pod1", "ep1")
+	_, err := enqueueJob(db, JobTypeDetectAds, "pod1", "ep1", 0)
 	require.NoError(t, err)
 
 	job, err := ClaimJob(db, []JobType{JobTypeDetectAds}, "main-app")
@@ -364,7 +366,7 @@ func TestCompleteJob_DetectAdsSuccess_NeedsNoResultPayload(t *testing.T) {
 
 func TestCompleteJob_FailureRequeuesUntilMaxAttempts(t *testing.T) {
 	db := openTestDB(t)
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
 
 	var jobID string
 	for i := 0; i < jobMaxAttempts; i++ {
@@ -393,8 +395,8 @@ func TestPendingJobCount(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), count)
 
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
-	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep2"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
+	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep2", 0))
 
 	count, err = PendingJobCount(db)
 	require.NoError(t, err)
@@ -413,11 +415,11 @@ func TestPendingJobCount(t *testing.T) {
 func TestClaimJob_PrioritizesDownloadsOverEnrichment(t *testing.T) {
 	db := openTestDB(t)
 
-	// Enrichment jobs enqueued first (older) must still lose to a newer download.
-	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1"))
-	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep2"))
-	time.Sleep(10 * time.Millisecond)
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep3"))
+	// Enrichment jobs for an older episode must still lose to a download
+	// for a newer one, regardless of enqueue order.
+	require.NoError(t, EnqueueTranscribeJob(db, "pod1", "ep1", 1000))
+	require.NoError(t, EnqueueFingerprintJob(db, "pod1", "ep2", 2000))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep3", 500))
 
 	all := []JobType{JobTypeDownload, JobTypeFingerprint, JobTypeTranscribe}
 	job, err := ClaimJob(db, all, "worker-1")
@@ -426,18 +428,18 @@ func TestClaimJob_PrioritizesDownloadsOverEnrichment(t *testing.T) {
 	assert.Equal(t, JobTypeDownload, job.Type)
 	assert.Equal(t, JobPriorityHigh, job.Priority)
 
-	// Equal-priority low jobs fall back to FIFO.
+	// Equal-priority low jobs fall back to newest-episode-first.
 	job, err = ClaimJob(db, all, "worker-1")
 	require.NoError(t, err)
 	require.NotNil(t, job)
-	assert.Equal(t, "ep1", job.EpisodeID)
+	assert.Equal(t, "ep2", job.EpisodeID)
 	assert.Equal(t, JobPriorityLow, job.Priority)
 }
 
 func TestBackfillJobPriorities(t *testing.T) {
 	db := openTestDB(t)
 
-	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1"))
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
 	// Simulate a job enqueued before the priority column existed.
 	require.NoError(t, db.Model(&Job{}).Where("1 = 1").Update("priority", 0).Error)
 
@@ -447,5 +449,29 @@ func TestBackfillJobPriorities(t *testing.T) {
 	require.NoError(t, db.First(&job).Error)
 	assert.Equal(t, JobPriorityHigh, job.Priority)
 	assert.False(t, db.Migrator().HasIndex(&Job{}, "idx_job_status_created"))
-	assert.True(t, db.Migrator().HasIndex(&Job{}, "idx_job_status_priority_created"))
+	assert.True(t, db.Migrator().HasIndex(&Job{}, "idx_job_status_priority_published"))
+}
+
+func TestBackfillJobEpisodePublishedAt(t *testing.T) {
+	db := openTestDB(t)
+	p := NewPodcastObj()
+	p.Id = "pod1"
+	p.Name = "Pod One"
+	p.Episodes = []*Episode{
+		{PodcastID: "pod1", Id: "ep1", PublishTimestamp: 1234},
+	}
+	require.NoError(t, p.SavePodcastMetadata(Config{FileHome: t.TempDir()}, db))
+	for _, ep := range p.Episodes {
+		require.NoError(t, db.Save(ep).Error)
+	}
+
+	// Simulate a job enqueued before the episode_published_at column
+	// existed (AutoMigrate would default it to 0).
+	require.NoError(t, EnqueueDownloadJob(db, "pod1", "ep1", 0))
+
+	require.NoError(t, BackfillJobEpisodePublishedAt(db))
+
+	var job Job
+	require.NoError(t, db.First(&job).Error)
+	assert.Equal(t, int64(1234), job.EpisodePublishedAt)
 }

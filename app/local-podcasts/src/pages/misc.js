@@ -42,7 +42,7 @@ export function AddPodcast() {
       navigate('/')
     } catch {
       setSubmitting(false)
-      setError('Couldn’t add that feed. Check the RSS URL and try again.')
+      setError('Couldn’t add that show. Check the RSS feed or Apple Podcasts URL and try again.')
     }
   }
 
@@ -56,10 +56,10 @@ export function AddPodcast() {
           </div>
           <h1 className="large-title">Add a Show</h1>
           <p style={{ color: 'var(--text-2)', marginTop: 8, marginBottom: 28, fontSize: 16 }}>
-            Paste a podcast’s RSS feed. New episodes download automatically, get scanned for ads, and are transcribed in the background.
+            Paste a podcast’s RSS feed or its Apple Podcasts link. New episodes download automatically, get scanned for ads, and are transcribed in the background.
           </p>
           <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <label htmlFor="rss" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-2)' }}>RSS feed URL</label>
+            <label htmlFor="rss" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-2)' }}>RSS feed or Apple Podcasts URL</label>
             <div style={{ position: 'relative' }}>
               <input
                 id="rss"
@@ -68,7 +68,7 @@ export function AddPodcast() {
                 inputMode="url"
                 autoComplete="off"
                 autoFocus
-                placeholder="https://example.com/feed.xml"
+                placeholder="https://example.com/feed.xml or https://podcasts.apple.com/…"
                 value={value}
                 onChange={e => setValue(e.target.value)}
                 style={{ paddingLeft: 42 }}
@@ -81,7 +81,7 @@ export function AddPodcast() {
             </button>
           </form>
           <p style={{ color: 'var(--text-3)', fontSize: 13, marginTop: 20 }}>
-            Tip: most podcast websites link their feed as “RSS”. Apple Podcasts and Spotify pages don’t expose it directly.
+            Tip: copy the link from the Apple Podcasts app or site (e.g. podcasts.apple.com/…), or use a feed’s direct RSS URL.
           </p>
         </div>
       </div>

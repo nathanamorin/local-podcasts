@@ -85,7 +85,7 @@ func TestClaimJob_DownloadJobUsesRSSAudioURLNotLocalAudioFile(t *testing.T) {
 		AudioFile:   localFile, // already downloaded once
 		RSSAudioURL: rssURL,
 	}).Error)
-	require.NoError(t, podcast.EnqueueDownloadJob(db, podcastID, episodeID))
+	require.NoError(t, podcast.EnqueueDownloadJob(db, podcastID, episodeID, 0))
 
 	pw := podcast.NewPodcastWatcher(podcast.Config{}, db)
 	h := New(podcast.Config{}, &pw, db)

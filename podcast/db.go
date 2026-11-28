@@ -49,16 +49,22 @@ func InitDB(dsn string, maxOpenConns int) (*gorm.DB, error) {
 		return nil, fmt.Errorf("automigrate: %w", err)
 	}
 
-	// Superseded by idx_job_status_priority_created (see Job). AutoMigrate
-	// never drops indexes, so remove the stale one explicitly - it would
+	// Superseded by idx_job_status_priority_published (see Job). AutoMigrate
+	// never drops indexes, so remove the stale ones explicitly - they would
 	// only add write overhead on the hot jobs table.
-	if db.Migrator().HasIndex(&Job{}, "idx_job_status_created") {
-		if err := db.Migrator().DropIndex(&Job{}, "idx_job_status_created"); err != nil {
-			return nil, fmt.Errorf("drop idx_job_status_created: %w", err)
+	for _, idx := range []string{"idx_job_status_created", "idx_job_status_priority_created"} {
+		if db.Migrator().HasIndex(&Job{}, idx) {
+			if err := db.Migrator().DropIndex(&Job{}, idx); err != nil {
+				return nil, fmt.Errorf("drop %s: %w", idx, err)
+			}
 		}
 	}
 
 	if err := BackfillJobPriorities(db); err != nil {
+		return nil, err
+	}
+
+	if err := BackfillJobEpisodePublishedAt(db); err != nil {
 		return nil, err
 	}
 

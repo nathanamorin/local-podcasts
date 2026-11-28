@@ -831,7 +831,7 @@ func DownloadAudioFile(url, destPath string) (int64, error) {
 // and chains a fingerprint job.
 func (p *Podcast) SyncPodcastEpisode(db *gorm.DB, episode *Episode) error {
 	if strings.HasPrefix(episode.AudioFile, "http") {
-		if err := EnqueueDownloadJob(db, p.Id, episode.Id); err != nil {
+		if err := EnqueueDownloadJob(db, p.Id, episode.Id, episode.PublishTimestamp); err != nil {
 			return fmt.Errorf("enqueue download job for episode %q: %w", episode.Name, err)
 		}
 	}

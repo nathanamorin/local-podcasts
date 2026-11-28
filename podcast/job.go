@@ -90,11 +90,11 @@ const jobMaxAttempts = 5
 type Job struct {
 	ID   string  `json:"id" gorm:"primaryKey"`
 	Type JobType `json:"type" gorm:"index"`
-	// status,priority,created_at is a composite index backing ClaimJob's
-	// "WHERE status = pending ORDER BY priority DESC, created_at LIMIT 1"
-	// query (it also serves PendingJobCount's status-only filter as a
-	// prefix; it replaced the older status,created_at index, which
-	// InitDB drops). Without
+	// status,priority,episode_published_at is a composite index backing
+	// ClaimJob's "WHERE status = pending ORDER BY priority DESC,
+	// episode_published_at DESC LIMIT 1" query (it also serves
+	// PendingJobCount's status-only filter as a prefix; it replaced the
+	// older status,priority,created_at index, which InitDB drops). Without
 	// it, that ORDER BY requires sorting every matching row from scratch on
 	// every single claim call - with a backlog of tens of thousands of
 	// pending jobs and dozens of worker pods polling every few seconds on a
@@ -102,16 +102,24 @@ type Job struct {
 	// severely enough that almost no jobs got processed.
 	PodcastID string    `json:"podcast_id" gorm:"index"`
 	EpisodeID string    `json:"episode_id" gorm:"index"`
-	Status    JobStatus `json:"status" gorm:"index:idx_job_status_priority_created,priority:1"`
+	Status    JobStatus `json:"status" gorm:"index:idx_job_status_priority_published,priority:1"`
 	// Priority is derived from Type at enqueue time (see jobPriorityFor);
 	// higher is claimed first.
-	Priority  int        `json:"priority" gorm:"not null;default:0;index:idx_job_status_priority_created,priority:2,sort:desc"`
-	Attempts  int        `json:"attempts"`
-	ClaimedBy string     `json:"claimed_by,omitempty"`
-	ClaimedAt *time.Time `json:"claimed_at,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	CreatedAt time.Time  `json:"created_at" gorm:"index:idx_job_status_priority_created,priority:3"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	Priority int `json:"priority" gorm:"not null;default:0;index:idx_job_status_priority_published,priority:2,sort:desc"`
+	// EpisodePublishedAt is copied from the episode's PublishTimestamp at
+	// enqueue time (denormalized rather than joined at claim time, so
+	// ClaimJob's hot-path query can still be served entirely by the
+	// status,priority,episode_published_at index - see ClaimJob). Within a
+	// priority tier, jobs for newer episodes are claimed first, on the
+	// theory that a newly-released episode is more likely to be waiting on
+	// a listener than a months-old backlog episode being processed FIFO.
+	EpisodePublishedAt int64      `json:"episode_published_at" gorm:"index:idx_job_status_priority_published,priority:3,sort:desc"`
+	Attempts           int        `json:"attempts"`
+	ClaimedBy          string     `json:"claimed_by,omitempty"`
+	ClaimedAt          *time.Time `json:"claimed_at,omitempty"`
+	Error              string     `json:"error,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // HashBits is a 64-bit audio-fingerprint hash (see the fingerprint package).
@@ -180,7 +188,7 @@ type EpisodeFingerprint struct {
 // same type already exists for it in a non-terminal state (pending or
 // processing) — keeps re-syncing a feed or re-running backfill idempotent.
 // Returns whether a new job was actually created.
-func enqueueJob(db *gorm.DB, jobType JobType, podcastID, episodeID string) (bool, error) {
+func enqueueJob(db *gorm.DB, jobType JobType, podcastID, episodeID string, episodePublishedAt int64) (bool, error) {
 	var existing int64
 	err := db.Model(&Job{}).
 		Where("type = ? AND podcast_id = ? AND episode_id = ? AND status IN ?",
@@ -194,12 +202,13 @@ func enqueueJob(db *gorm.DB, jobType JobType, podcastID, episodeID string) (bool
 	}
 
 	job := Job{
-		ID:        uuid.NewString(),
-		Type:      jobType,
-		Priority:  jobPriorityFor(jobType),
-		PodcastID: podcastID,
-		EpisodeID: episodeID,
-		Status:    JobStatusPending,
+		ID:                 uuid.NewString(),
+		Type:               jobType,
+		Priority:           jobPriorityFor(jobType),
+		PodcastID:          podcastID,
+		EpisodeID:          episodeID,
+		EpisodePublishedAt: episodePublishedAt,
+		Status:             JobStatusPending,
 	}
 	if err := db.Create(&job).Error; err != nil {
 		return false, err
@@ -209,22 +218,22 @@ func enqueueJob(db *gorm.DB, jobType JobType, podcastID, episodeID string) (bool
 
 // EnqueueDownloadJob enqueues a job for a worker to download an episode's
 // audio file.
-func EnqueueDownloadJob(db *gorm.DB, podcastID, episodeID string) error {
-	_, err := enqueueJob(db, JobTypeDownload, podcastID, episodeID)
+func EnqueueDownloadJob(db *gorm.DB, podcastID, episodeID string, episodePublishedAt int64) error {
+	_, err := enqueueJob(db, JobTypeDownload, podcastID, episodeID, episodePublishedAt)
 	return err
 }
 
 // EnqueueFingerprintJob enqueues a job for a worker to compute audio
 // fingerprints for an already-downloaded episode.
-func EnqueueFingerprintJob(db *gorm.DB, podcastID, episodeID string) error {
-	_, err := enqueueJob(db, JobTypeFingerprint, podcastID, episodeID)
+func EnqueueFingerprintJob(db *gorm.DB, podcastID, episodeID string, episodePublishedAt int64) error {
+	_, err := enqueueJob(db, JobTypeFingerprint, podcastID, episodeID, episodePublishedAt)
 	return err
 }
 
 // EnqueueTranscribeJob enqueues a job for a worker to transcribe an
 // already-downloaded episode's audio with whisper.
-func EnqueueTranscribeJob(db *gorm.DB, podcastID, episodeID string) error {
-	_, err := enqueueJob(db, JobTypeTranscribe, podcastID, episodeID)
+func EnqueueTranscribeJob(db *gorm.DB, podcastID, episodeID string, episodePublishedAt int64) error {
+	_, err := enqueueJob(db, JobTypeTranscribe, podcastID, episodeID, episodePublishedAt)
 	return err
 }
 
@@ -255,7 +264,7 @@ func EnqueueMissingTranscribeJobs(db *gorm.DB) (int, error) {
 		if _, ok := transcribed[ep.Id]; ok {
 			continue
 		}
-		created, err := enqueueJob(db, JobTypeTranscribe, ep.PodcastID, ep.Id)
+		created, err := enqueueJob(db, JobTypeTranscribe, ep.PodcastID, ep.Id, ep.PublishTimestamp)
 		if err != nil {
 			return enqueued, fmt.Errorf("enqueue transcribe job for episode %s: %w", ep.Id, err)
 		}
@@ -300,7 +309,7 @@ func EnqueueMissingFingerprintJobs(db *gorm.DB) (int, error) {
 		if _, ok := fingerprinted[ep.Id]; ok {
 			continue
 		}
-		created, err := enqueueJob(db, JobTypeFingerprint, ep.PodcastID, ep.Id)
+		created, err := enqueueJob(db, JobTypeFingerprint, ep.PodcastID, ep.Id, ep.PublishTimestamp)
 		if err != nil {
 			return enqueued, fmt.Errorf("enqueue fingerprint job for episode %s: %w", ep.Id, err)
 		}
@@ -384,9 +393,34 @@ func BackfillJobPriorities(db *gorm.DB) error {
 	return nil
 }
 
-// ClaimJob atomically claims the highest-priority (then oldest) pending job
-// matching one of the given types, for the named worker. It returns (nil, nil) if no job is
-// available.
+// BackfillJobEpisodePublishedAt sets EpisodePublishedAt on existing
+// non-terminal jobs that predate the column (which AutoMigrate defaults to
+// 0), by copying it from the referenced episode's PublishTimestamp. Jobs
+// stuck at 0 would otherwise sort last under ClaimJob's "newest episode
+// first" ordering, starving them behind every correctly-populated job.
+// Cheap and idempotent: run at startup.
+func BackfillJobEpisodePublishedAt(db *gorm.DB) error {
+	res := db.Exec(`
+		UPDATE jobs
+		SET episode_published_at = episodes.publish_timestamp
+		FROM episodes
+		WHERE jobs.episode_id = episodes.id
+		  AND jobs.podcast_id = episodes.podcast_id
+		  AND jobs.episode_published_at = 0
+		  AND episodes.publish_timestamp != 0
+		  AND jobs.status IN ?`, []JobStatus{JobStatusPending, JobStatusProcessing})
+	if res.Error != nil {
+		return fmt.Errorf("backfill episode_published_at: %w", res.Error)
+	}
+	if res.RowsAffected > 0 {
+		klog.Infof("backfilled episode_published_at on %d jobs", res.RowsAffected)
+	}
+	return nil
+}
+
+// ClaimJob atomically claims the highest-priority (then newest-episode)
+// pending job matching one of the given types, for the named worker. It
+// returns (nil, nil) if no job is available.
 func ClaimJob(db *gorm.DB, types []JobType, workerID string) (*Job, error) {
 	if err := requeueStuckJobs(db); err != nil {
 		klog.Errorf("error requeuing stuck jobs: %s", err)
@@ -407,9 +441,10 @@ func ClaimJob(db *gorm.DB, types []JobType, workerID string) (*Job, error) {
 		var job Job
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("type IN ? AND status = ?", types, JobStatusPending).
-			Order("priority DESC, created_at").
+			Order("priority DESC, episode_published_at DESC").
 			// Take, not First: First appends ", id" to the ORDER BY,
-			// which the status,priority,created_at index can't satisfy.
+			// which the status,priority,episode_published_at index can't
+			// satisfy.
 			Take(&job).Error
 		if err != nil {
 			if err == gorm.ErrRecordNotFound {
@@ -513,17 +548,17 @@ func CompleteJob(db *gorm.DB, jobID string, success bool, errMsg string, result 
 
 	switch job.Type {
 	case JobTypeDownload:
-		if err := EnqueueFingerprintJob(db, job.PodcastID, job.EpisodeID); err != nil {
+		if err := EnqueueFingerprintJob(db, job.PodcastID, job.EpisodeID, job.EpisodePublishedAt); err != nil {
 			klog.Errorf("error enqueuing fingerprint job for episode %s: %s", job.EpisodeID, err)
 		}
 		// Transcription only depends on the downloaded audio (same as
 		// fingerprinting), not on fingerprinting itself, so it's enqueued
 		// in parallel rather than chained after the fingerprint job.
-		if err := EnqueueTranscribeJob(db, job.PodcastID, job.EpisodeID); err != nil {
+		if err := EnqueueTranscribeJob(db, job.PodcastID, job.EpisodeID, job.EpisodePublishedAt); err != nil {
 			klog.Errorf("error enqueuing transcribe job for episode %s: %s", job.EpisodeID, err)
 		}
 	case JobTypeFingerprint:
-		if _, err := enqueueJob(db, JobTypeDetectAds, job.PodcastID, job.EpisodeID); err != nil {
+		if _, err := enqueueJob(db, JobTypeDetectAds, job.PodcastID, job.EpisodeID, job.EpisodePublishedAt); err != nil {
 			klog.Errorf("error enqueuing ad-detection job for episode %s: %s", job.EpisodeID, err)
 		}
 	}
