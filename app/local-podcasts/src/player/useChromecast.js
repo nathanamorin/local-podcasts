@@ -99,7 +99,7 @@ export function useChromecast() {
     const session = cast.framework.CastContext.getInstance().getCurrentSession()
     if (!session) return
 
-    const mediaInfo = new chrome.cast.media.MediaInfo(url, 'audio/mpeg')
+    const mediaInfo = new chrome.cast.media.MediaInfo(url, metadata.contentType || 'audio/mpeg')
     mediaInfo.streamType = chrome.cast.media.StreamType.BUFFERED
     const meta = new chrome.cast.media.MusicTrackMediaMetadata()
     meta.title = metadata.title || ''

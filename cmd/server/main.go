@@ -105,6 +105,10 @@ func main() {
 	// podcast.RunAdDetectionLoop.
 	go podcast.RunAdDetectionLoop(db, nil)
 
+	// One-shot: fill in lengths for downloaded episodes that never got one
+	// (e.g. m4a files from before GetAudioLength supported MP4).
+	go podcast.BackfillAudioLengths(db, podcastConfig)
+
 	s := gocron.NewScheduler(time.UTC)
 	if _, err = s.Every(10).Minutes().Do(h.EnqueueAll); err != nil {
 		klog.Errorf("error setting up cron job refresh: %s", err)

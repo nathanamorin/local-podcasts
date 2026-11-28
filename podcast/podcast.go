@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"os"
@@ -735,8 +736,9 @@ func (p *Podcast) Update(config Config, db *gorm.DB) error {
 	return nil
 }
 
-// GetAudioLength decodes audioFile (mp3) just far enough to compute its
-// duration in seconds. It's a pure, DB-free function so worker pods (which
+// GetAudioLength computes audioFile's duration in seconds. MP4-family files
+// (m4a/mp4/m4b) are read from their movie header; anything else is decoded
+// as mp3. It's a pure, DB-free function so worker pods (which
 // have no database access) can call it directly after downloading a file.
 func GetAudioLength(audioFile string) (int64, error) {
 	info, err := os.Stat(audioFile)
@@ -752,6 +754,18 @@ func GetAudioLength(audioFile string) (int64, error) {
 		return -1, fmt.Errorf("open %s: %w", audioFile, err)
 	}
 	defer r.Close()
+
+	header := make([]byte, 12)
+	if _, err := io.ReadFull(r, header); err == nil && isMP4(header) {
+		length, err := mp4Duration(r, info.Size())
+		if err != nil {
+			return -1, fmt.Errorf("read mp4 duration %s (size=%d): %w", audioFile, info.Size(), err)
+		}
+		return length, nil
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return -1, fmt.Errorf("seek %s: %w", audioFile, err)
+	}
 
 	d, err := mp3.NewDecoder(r)
 	if err != nil {

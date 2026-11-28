@@ -589,8 +589,20 @@ function absoluteUrl(path) {
   return `${window.location.protocol}//${window.location.host}${path}`
 }
 
+// Content type for the Cast receiver, from the stored file's extension
+// (m4a/mp4/m4b are AAC-in-MP4; everything else is served as mp3).
+function audioContentType(episode) {
+  const ext = (episode.audio_file || '').split('?')[0].split('.').pop().toLowerCase()
+  return ['m4a', 'mp4', 'm4b'].includes(ext) ? 'audio/mp4' : 'audio/mpeg'
+}
+
 function castMeta(podcast, episode) {
-  return { title: episode.name, artist: podcast.name, artwork: absoluteUrl(imageUrl(podcast.id)) }
+  return {
+    title: episode.name,
+    artist: podcast.name,
+    artwork: absoluteUrl(imageUrl(podcast.id)),
+    contentType: audioContentType(episode),
+  }
 }
 
 export function usePlayer() {

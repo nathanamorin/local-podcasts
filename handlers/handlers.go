@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,15 @@ import (
 )
 
 const UserDataPath = "user_data"
+
+// The runtime image has no /etc/mime.types, so without these http.ServeFile
+// would sniff MP4-family audio as "video/mp4".
+func init() {
+	for _, ext := range []string{".m4a", ".m4b", ".mp4"} {
+		_ = mime.AddExtensionType(ext, "audio/mp4")
+	}
+	_ = mime.AddExtensionType(".mp3", "audio/mpeg")
+}
 
 type podcastList struct {
 	Podcasts   []podcast.Podcast `json:"podcasts"`
