@@ -39,11 +39,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: app/local-podcasts/package-lock.json
-      - name: Start docker compose stack
-        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --wait --wait-timeout 900
       - name: Install Playwright
         working-directory: app/local-podcasts
         run: npm ci && npx playwright install --with-deps chromium
+      - name: Start docker compose stack
+        run: docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d --wait --wait-timeout 900
       - name: Run e2e tests
         working-directory: app/local-podcasts
         run: npm run test:e2e
