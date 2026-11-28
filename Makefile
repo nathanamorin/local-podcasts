@@ -6,7 +6,7 @@ mkfile_dir := $(dir $(mkfile_path))
 # Generate the OpenAPI/Swagger spec from Go handler annotations (swaggo/swag).
 # Required before `go build`/`go test` since apidocs/ is generated, not committed.
 generate-docs:
-	go tool swag init -g main.go --output apidocs --parseInternal
+	go tool swag init -g cmd/server/main.go --output apidocs --parseInternal
 
 # Start all services with hot reload via Docker Compose (air for backend, npm start for frontend)
 up:
