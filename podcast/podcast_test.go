@@ -372,18 +372,41 @@ func TestGetEpisodeAudioFilePath_NotFound(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ListPodcasts & cache
+// Podcast listing (direct DB queries - no in-memory cache)
 // ---------------------------------------------------------------------------
 
-func TestListPodcasts_Empty(t *testing.T) {
+// seedListingPodcast inserts a podcast whose episodes have the given publish
+// timestamps directly into the DB.
+func seedListingPodcast(t *testing.T, db *gorm.DB, id string, publishTimestamps ...int64) {
+	t.Helper()
+	require.NoError(t, db.Create(&Podcast{Id: id, Name: "Podcast " + id}).Error)
+	for i, ts := range publishTimestamps {
+		require.NoError(t, db.Create(&Episode{
+			PodcastID:        id,
+			Id:               fmt.Sprintf("%s-ep-%d", id, i),
+			Name:             fmt.Sprintf("%s episode %d", id, i),
+			PublishTimestamp: ts,
+		}).Error)
+	}
+}
+
+func podcastIDs(podcasts []Podcast) []string {
+	ids := make([]string, len(podcasts))
+	for i := range podcasts {
+		ids[i] = podcasts[i].Id
+	}
+	return ids
+}
+
+func TestListPodcastRows_Empty(t *testing.T) {
 	db := openTestDB(t)
 	pw := NewPodcastWatcher(tempConfig(t), db)
-	podcasts, err := pw.ListPodcasts()
+	podcasts, err := pw.ListPodcastRows()
 	require.NoError(t, err)
 	assert.Empty(t, podcasts)
 }
 
-func TestListPodcasts(t *testing.T) {
+func TestListPodcastRows(t *testing.T) {
 	db := openTestDB(t)
 	config := tempConfig(t)
 	pw := NewPodcastWatcher(config, db)
@@ -391,66 +414,136 @@ func TestListPodcasts(t *testing.T) {
 	p := mustParseRss(t, testData, "https://test123")
 	savePodcast(t, p, config, db)
 
-	podcasts, err := pw.ListPodcasts()
+	podcasts, err := pw.ListPodcastRows()
 	require.NoError(t, err)
-	require.Equal(t, 1, len(podcasts))
+	require.Len(t, podcasts, 1)
 	assert.Equal(t, p.Id, podcasts[0].Id)
+	assert.Empty(t, podcasts[0].Episodes, "rows only - the update worker loads episodes itself")
 }
 
-func TestListPodcasts_UsesCache(t *testing.T) {
+func TestListPodcastsPage_OrderingAndLatestEpisode(t *testing.T) {
+	db := openTestDB(t)
+	pw := NewPodcastWatcher(tempConfig(t), db)
+
+	seedListingPodcast(t, db, "pod-a", 100, 50)
+	seedListingPodcast(t, db, "pod-b", 300, 10)
+	seedListingPodcast(t, db, "pod-c") // no episodes: sorts last
+	seedListingPodcast(t, db, "pod-d", 200)
+
+	first, total, err := pw.ListPodcastsPage(1, 2)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), total)
+	assert.Equal(t, []string{"pod-b", "pod-d"}, podcastIDs(first))
+	require.NotNil(t, first[0].LatestEpisode)
+	assert.Equal(t, int64(300), first[0].LatestEpisode.PublishTimestamp)
+	assert.Empty(t, first[0].Episodes)
+
+	second, _, err := pw.ListPodcastsPage(2, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"pod-a", "pod-c"}, podcastIDs(second))
+	require.NotNil(t, second[0].LatestEpisode)
+	assert.Equal(t, int64(100), second[0].LatestEpisode.PublishTimestamp)
+	assert.Nil(t, second[1].LatestEpisode)
+
+	past, _, err := pw.ListPodcastsPage(3, 2)
+	require.NoError(t, err)
+	assert.Empty(t, past)
+}
+
+func TestListPodcastsPage_SeesNewRowsImmediately(t *testing.T) {
+	db := openTestDB(t)
+	pw := NewPodcastWatcher(tempConfig(t), db)
+
+	seedListingPodcast(t, db, "pod-a", 100)
+	_, total, err := pw.ListPodcastsPage(1, 20)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+
+	seedListingPodcast(t, db, "pod-b", 200)
+	podcasts, total, err := pw.ListPodcastsPage(1, 20)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	assert.Equal(t, []string{"pod-b", "pod-a"}, podcastIDs(podcasts))
+}
+
+func TestGetPodcastMetadata(t *testing.T) {
+	db := openTestDB(t)
+	pw := NewPodcastWatcher(tempConfig(t), db)
+
+	seedListingPodcast(t, db, "pod-a", 100, 300, 200)
+	seedListingPodcast(t, db, "pod-empty")
+
+	got, err := pw.GetPodcastMetadata("pod-a")
+	require.NoError(t, err)
+	assert.Equal(t, "Podcast pod-a", got.Name)
+	assert.Empty(t, got.Episodes)
+	require.NotNil(t, got.LatestEpisode)
+	assert.Equal(t, int64(300), got.LatestEpisode.PublishTimestamp)
+
+	empty, err := pw.GetPodcastMetadata("pod-empty")
+	require.NoError(t, err)
+	assert.Nil(t, empty.LatestEpisode)
+
+	_, err = pw.GetPodcastMetadata("doesnotexist")
+	assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+func TestListPodcastsWithEpisodes(t *testing.T) {
+	db := openTestDB(t)
+	pw := NewPodcastWatcher(tempConfig(t), db)
+
+	seedListingPodcast(t, db, "pod-a", 100, 300)
+	seedListingPodcast(t, db, "pod-empty")
+	seedListingPodcast(t, db, "pod-b", 400)
+
+	podcasts, err := pw.ListPodcastsWithEpisodes()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"pod-b", "pod-a", "pod-empty"}, podcastIDs(podcasts))
+	require.Len(t, podcasts[1].Episodes, 2)
+	assert.Equal(t, int64(300), podcasts[1].Episodes[0].PublishTimestamp, "episodes newest-first")
+}
+
+// TestSync_OnlyWritesChangedExistingEpisodes guards against the old
+// behaviour of UPDATE-ing every existing episode row on every RSS sync, even
+// when the feed hadn't changed (hundreds of thousands of writes per refresh
+// cycle in production).
+func TestSync_OnlyWritesChangedExistingEpisodes(t *testing.T) {
 	db := openTestDB(t)
 	config := tempConfig(t)
 	pw := NewPodcastWatcher(config, db)
 
 	p := mustParseRss(t, testData, "https://test123")
 	savePodcast(t, p, config, db)
+	require.Len(t, p.Episodes, 2)
 
-	// Warm the cache.
-	first, err := pw.ListPodcasts()
+	fresh, err := pw.loadPodcastForUpdate(p.Id)
 	require.NoError(t, err)
-	require.Equal(t, 1, len(first))
+	require.Len(t, fresh.Episodes, 2)
 
-	// Insert a second podcast directly into DB behind the watcher's back.
-	p2 := mustParseRss(t, testDataWithUpdate, "https://test456")
-	p2.Id = "aabb1234aabb1234"
-	p2.ImageFile = "image.jpg"
-	for _, ep := range p2.Episodes {
-		ep.PodcastID = p2.Id
+	unchanged, changed := fresh.Episodes[0], fresh.Episodes[1]
+	feedReadOrder := changed.ReadOrder
+	// Make the in-memory copy disagree with the feed, so syncNewData sees a
+	// ReadOrder change for exactly this one episode.
+	changed.ReadOrder = feedReadOrder + 100
+
+	// A concurrent writer edits both rows after our snapshot was taken. If
+	// the sync wrote an episode back, it would revert that row's name.
+	for _, ep := range []*Episode{unchanged, changed} {
+		require.NoError(t, db.Model(&Episode{}).
+			Where("podcast_id = ? AND id = ?", p.Id, ep.Id).
+			Update("name", "edited concurrently").Error)
 	}
-	require.NoError(t, p2.SavePodcastMetadata(config, db))
 
-	// Cached result should still show only 1.
-	cached, err := pw.ListPodcasts()
-	require.NoError(t, err)
-	assert.Equal(t, 1, len(cached))
-}
+	require.NoError(t, fresh.syncNewData(testData))
+	assert.Equal(t, map[string]struct{}{changed.Id: {}}, fresh.feedChangedEpisodeIDs)
+	require.NoError(t, fresh.SavePodcastMetadata(config, db))
 
-func TestInvalidateCache(t *testing.T) {
-	db := openTestDB(t)
-	config := tempConfig(t)
-	pw := NewPodcastWatcher(config, db)
+	var gotUnchanged, gotChanged Episode
+	require.NoError(t, db.Where("podcast_id = ? AND id = ?", p.Id, unchanged.Id).First(&gotUnchanged).Error)
+	require.NoError(t, db.Where("podcast_id = ? AND id = ?", p.Id, changed.Id).First(&gotChanged).Error)
 
-	p := mustParseRss(t, testData, "https://test123")
-	savePodcast(t, p, config, db)
-
-	// Warm cache.
-	_, err := pw.ListPodcasts()
-	require.NoError(t, err)
-
-	// Insert another podcast directly into the DB.
-	p2 := mustParseRss(t, testDataWithUpdate, "https://test456")
-	p2.Id = "aabb1234aabb1234"
-	p2.ImageFile = "image.jpg"
-	for _, ep := range p2.Episodes {
-		ep.PodcastID = p2.Id
-	}
-	require.NoError(t, p2.SavePodcastMetadata(config, db))
-
-	pw.InvalidateCache()
-
-	fresh, err := pw.ListPodcasts()
-	require.NoError(t, err)
-	assert.Equal(t, 2, len(fresh))
+	assert.Equal(t, "edited concurrently", gotUnchanged.Name, "unchanged episode must not be rewritten")
+	assert.Equal(t, feedReadOrder, gotChanged.ReadOrder, "changed episode's new ReadOrder must be persisted")
 }
 
 // ---------------------------------------------------------------------------

@@ -51,9 +51,8 @@ type pagination struct {
 }
 
 // defaultPodcastPageSize/maxPodcastPageSize bound the page_size accepted by
-// the /podcasts list endpoint. The full podcast list is small enough to be
-// cached entirely in memory (see PodcastWatcher.podcastsCache), so pagination
-// here is just an in-memory slice of that cached list.
+// the /podcasts list endpoint (ordering/pagination done in SQL - see
+// PodcastWatcher.ListPodcastsPage).
 const (
 	defaultPodcastPageSize = 20
 	maxPodcastPageSize     = 100
@@ -158,7 +157,7 @@ func (h *Handler) EnqueueAll() {
 		klog.Infof("podcasts still in update queue, skipping cron update")
 		return
 	}
-	podcasts, err := h.pw.ListPodcasts()
+	podcasts, err := h.pw.ListPodcastRows()
 	if err != nil {
 		klog.Errorf("error listing podcasts on refresh: %s", err)
 		return
@@ -191,35 +190,21 @@ func (h *Handler) Refresh(c echo.Context) error {
 // @Failure      500  {object}  map[string]string
 // @Router       /podcasts [get]
 func (h *Handler) ListPodcasts(c echo.Context) error {
-	podcasts, err := h.pw.ListPodcasts()
+	page, pageSize := parsePageParams(c, defaultPodcastPageSize, maxPodcastPageSize)
+
+	podcasts, total, err := h.pw.ListPodcastsPage(page, pageSize)
 	if err != nil {
 		klog.Errorf("error listing podcasts: %s", err)
 		return c.String(http.StatusInternalServerError, `{"error": "error listing podcasts"}`)
 	}
 
-	for idx := range podcasts {
-		podcasts[idx].Episodes = nil
-	}
-
-	page, pageSize := parsePageParams(c, defaultPodcastPageSize, maxPodcastPageSize)
-	total := len(podcasts)
-
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-
 	return c.JSON(http.StatusOK, podcastList{
-		Podcasts: podcasts[start:end],
+		Podcasts: podcasts,
 		Pagination: pagination{
 			Page:     page,
 			PageSize: pageSize,
-			Total:    int64(total),
-			HasMore:  end < total,
+			Total:    total,
+			HasMore:  int64(page*pageSize) < total,
 		},
 	})
 }
@@ -252,7 +237,6 @@ func (h *Handler) AddPodcast(c echo.Context) error {
 		return c.String(http.StatusBadRequest, `{"error": "error processing podcast rss url"}`)
 	}
 
-	h.pw.InvalidateCache()
 	h.pw.EnqueuePodcast(*podcastData)
 
 	return c.JSON(http.StatusOK, podcastData)
@@ -268,15 +252,13 @@ func (h *Handler) AddPodcast(c echo.Context) error {
 // @Failure      500         {object}  map[string]string
 // @Router       /podcasts/{podcast_id} [get]
 func (h *Handler) GetPodcast(c echo.Context) error {
-	podcastData, err := h.pw.GetPodcast(c.Param("podcast_id"))
+	// Metadata only: the full episode list can be thousands of entries for
+	// some podcasts; clients fetch it in pages via ListEpisodes instead.
+	podcastData, err := h.pw.GetPodcastMetadata(c.Param("podcast_id"))
 	if err != nil {
 		klog.Errorf("error getting podcast: %s", err)
 		return c.String(http.StatusInternalServerError, `{"error": "error getting podcast"}`)
 	}
-
-	// The full episode list can be thousands of entries for some podcasts;
-	// clients fetch it in pages via ListEpisodes instead.
-	podcastData.Episodes = nil
 
 	return c.JSON(http.StatusOK, podcastData)
 }
@@ -380,7 +362,7 @@ func (h *Handler) GetEpisodeTranscript(c echo.Context) error {
 // @Failure      500  {object}  map[string]string
 // @Router       /podcasts/{podcast_id}/image [get]
 func (h *Handler) GetPodcastImage(c echo.Context) error {
-	podcastData, err := h.pw.GetPodcast(c.Param("podcast_id"))
+	podcastData, err := h.pw.GetPodcastMetadata(c.Param("podcast_id"))
 	if err != nil {
 		klog.Errorf("error getting podcast: %s", err)
 		return c.String(http.StatusInternalServerError, `{"error": "error getting podcast"}`)
@@ -474,7 +456,7 @@ func (h *Handler) StreamEpisode(c echo.Context) error {
 // @Failure      500  {object}  map[string]string
 // @Router       /rss/all [get]
 func (h *Handler) RSSAll(c echo.Context) error {
-	podcasts, err := h.pw.ListPodcasts()
+	podcasts, err := h.pw.ListPodcastsWithEpisodes()
 	if err != nil {
 		klog.Errorf("error getting podcasts for rss: %s", err)
 		return c.String(http.StatusInternalServerError, `{"error": "error getting podcast"}`)

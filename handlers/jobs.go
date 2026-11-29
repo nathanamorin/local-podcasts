@@ -96,12 +96,8 @@ func (h *Handler) ClaimJob(c echo.Context) error {
 	}
 
 	if job.Type == podcast.JobTypeDownload {
-		p, err := h.pw.GetPodcast(job.PodcastID)
+		ep, err := h.pw.GetEpisode(job.PodcastID, job.EpisodeID)
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "error loading podcast for job"})
-		}
-		ep, ok := p.EpisodeByID(job.EpisodeID)
-		if !ok {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "episode not found for job"})
 		}
 		resp.RSSAudioURL = ep.RSSAudioURL
@@ -142,7 +138,6 @@ func (h *Handler) CompleteJob(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "error completing job"})
 	}
 
-	h.pw.InvalidateCache()
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -228,7 +223,6 @@ func (h *Handler) UploadJobAudio(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "error completing job"})
 	}
 
-	h.pw.InvalidateCache()
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
