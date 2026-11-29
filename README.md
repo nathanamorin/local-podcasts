@@ -136,6 +136,27 @@ An OpenAPI 3.0 spec is generated from Go handler annotations (via [swaggo/swag](
 
 Prometheus metrics (including Go/process runtime metrics and a custom `local_podcasts_episode_downloads_total` counter, labeled by podcast and success/failure) are exposed at `/metrics`. In the deployed cluster this is scraped by a `ServiceMonitor` (see `deployment/deployment.yaml`).
 
+## Browser telemetry (errors, stalls, page performance)
+
+The UI uses the [Grafana Faro](https://grafana.com/oss/faro/) web SDK (`app/local-podcasts/src/lib/telemetry.js`). Payloads go to `POST /client-telemetry` on the app's own origin, so they pass through the same SSO gate as everything else and need no API key or CORS setup. The server (`handlers/telemetry.go`):
+
+- replaces any user in the payload with the gate's `X-Auth-Request-User`;
+- records Prometheus metrics from the main signals, labelled only with server-chosen values, so clients can't create unbounded series;
+- forwards the payload to a Faro collector, such as Alloy's `faro.receiver`, when `LOCAL_PODCASTS_FARO_COLLECTOR_URL` is set (e.g. `http://alloy.monitoring.svc.cluster.local:12347/collect`), which writes it to Loki. Without that variable the metrics are still recorded.
+
+What is tracked:
+
+| Signal | Source | Metric |
+| --- | --- | --- |
+| Playback stalls: buffering ≥0.5s while the listener wants audio. `kind`: `midstream` / `seek` / `startup`; `outcome`: `recovered` / `abandoned` / `ongoing`; `player`: `local` / `cast` | `<audio>` `waiting`→`playing`, Cast `BUFFERING` | `local_podcasts_client_playback_stall_seconds` (histogram) |
+| Stream startup: pressing play → audio playing | player | `local_podcasts_client_stream_startup_seconds{player}` |
+| Stream errors, playback given up, `play()` rejections, Cast errors | player | `local_podcasts_client_events_total{event}` |
+| Uncaught JS errors, promise rejections, React render errors | Faro, React root hooks | `local_podcasts_client_exceptions_total` |
+| Failed (network/5xx) and slow (≥3s) API calls | `fetch` wrapper | `local_podcasts_client_api_request_issues_total{route,issue}` |
+| Page load, Core Web Vitals (LCP, FCP, INP, TTFB, CLS) | Faro | `local_podcasts_client_page_load_seconds`, `local_podcasts_client_web_vital_seconds{vital}`, `local_podcasts_client_cumulative_layout_shift` |
+
+On the server side, `local_podcasts_stream_requests_total{result}` (ok / missing / invalid / error) and `local_podcasts_stream_setup_duration_seconds` show the server's part of stream startup. Compare them with the browser's startup time to tell a slow server from a slow network or client. Stall kinds and outcomes are documented in `handlers/telemetry.go`.
+
 Run `make generate-docs` to regenerate the spec locally before `go build`/`go test`, since the generated `apidocs/` package is not committed to version control.
 
 `POST /podcasts` accepts either a direct RSS feed URL, or an Apple Podcasts show URL (e.g. `https://podcasts.apple.com/us/podcast/the-daily/id1200361736`), which is automatically resolved to its RSS feed via Apple's free iTunes Lookup API.

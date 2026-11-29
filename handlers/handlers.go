@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/labstack/echo/v4"
+	"github.com/nathanamorin/local-podcasts/metrics"
 	"github.com/nathanamorin/local-podcasts/podcast"
 	"gorm.io/gorm"
 	"k8s.io/klog/v2"
@@ -92,6 +94,11 @@ type Handler struct {
 	config podcast.Config
 	pw     *podcast.PodcastWatcher
 	db     *gorm.DB
+
+	// Faro collector that /client-telemetry forwards to (see telemetry.go);
+	// empty disables forwarding.
+	telemetryURL    string
+	telemetryClient *http.Client
 }
 
 func New(config podcast.Config, pw *podcast.PodcastWatcher, db *gorm.DB) *Handler {
@@ -130,6 +137,7 @@ func (h *Handler) Register(e *echo.Echo) {
 	e.GET("/doc/redoc.standalone.js", h.RedocBundle)
 
 	e.GET("/metrics", h.Metrics)
+	e.POST("/client-telemetry", h.ClientTelemetry)
 
 	// These status endpoints are not intended to provide secure user data management.
 	// The only data stored are podcast status, played, etc. In the intended local
@@ -415,6 +423,7 @@ func (h *Handler) streamUnavailable(c echo.Context, podcastID, episodeID, reason
 // @Failure      503  {object}  streamUnavailableResponse
 // @Router       /podcasts/{podcast_id}/episodes/{episode_id}/stream [get]
 func (h *Handler) StreamEpisode(c echo.Context) error {
+	start := time.Now()
 	podcastID := c.Param("podcast_id")
 	episodeID := c.Param("episode_id")
 
@@ -424,6 +433,7 @@ func (h *Handler) StreamEpisode(c echo.Context) error {
 	filePath, err := podcast.GetEpisodeAudioFilePath(h.db, h.config, podcastID, episodeID)
 	if err != nil {
 		klog.Errorf("error getting audio file for episode %s/%s: %s", podcastID, episodeID, err)
+		metrics.StreamRequestsTotal.WithLabelValues("error").Inc()
 		return c.String(http.StatusInternalServerError, `{"error": "error getting stream"}`)
 	}
 
@@ -432,6 +442,7 @@ func (h *Handler) StreamEpisode(c echo.Context) error {
 	if err != nil || info.Size() == 0 {
 		klog.Warningf("audio file missing or empty for episode %s/%s (%s), requeuing for download",
 			podcastID, episodeID, filePath)
+		metrics.StreamRequestsTotal.WithLabelValues("missing").Inc()
 		return h.streamUnavailable(c, podcastID, episodeID, "episode audio not downloaded yet")
 	}
 
@@ -439,9 +450,12 @@ func (h *Handler) StreamEpisode(c echo.Context) error {
 		klog.Warningf("audio file invalid for episode %s/%s (%s): %s — requeuing for download",
 			podcastID, episodeID, filePath, err)
 		os.Remove(filePath)
+		metrics.StreamRequestsTotal.WithLabelValues("invalid").Inc()
 		return h.streamUnavailable(c, podcastID, episodeID, "episode audio file was invalid")
 	}
 
+	metrics.StreamRequestsTotal.WithLabelValues("ok").Inc()
+	metrics.StreamSetupDuration.Observe(time.Since(start).Seconds())
 	c.Response().Status = http.StatusOK
 	http.ServeFile(c.Response().Writer, c.Request(), filePath)
 	return nil

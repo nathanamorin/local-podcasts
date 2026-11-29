@@ -1,5 +1,6 @@
 /* global cast, chrome */
 import { useState, useEffect, useCallback, useRef } from 'react'
+import { pushEvent } from '../lib/telemetry'
 
 // Module-level guard so CastContext is only configured once per page load
 let castInitialized = false
@@ -27,6 +28,7 @@ export function useChromecast() {
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [deviceName, setDeviceName] = useState('')
+  const [isBuffering, setIsBuffering] = useState(false)
 
   const playerRef = useRef(null)
   const pcRef = useRef(null)
@@ -54,6 +56,7 @@ export function useChromecast() {
       const onPaused = () => setIsPaused(playerRef.current.isPaused)
       const onTime = () => setCurrentTime(playerRef.current.currentTime || 0)
       const onDuration = () => setDuration(playerRef.current.duration || 0)
+      const onPlayerState = () => setIsBuffering(playerRef.current.playerState === chrome.cast.media.PlayerState.BUFFERING)
 
       ctx.addEventListener(CastContextEventType.CAST_STATE_CHANGED, onCastState)
       ctx.addEventListener(CastContextEventType.SESSION_STATE_CHANGED, onSessionState)
@@ -61,6 +64,7 @@ export function useChromecast() {
       pc.addEventListener(RemotePlayerEventType.IS_PAUSED_CHANGED, onPaused)
       pc.addEventListener(RemotePlayerEventType.CURRENT_TIME_CHANGED, onTime)
       pc.addEventListener(RemotePlayerEventType.DURATION_CHANGED, onDuration)
+      pc.addEventListener(RemotePlayerEventType.PLAYER_STATE_CHANGED, onPlayerState)
 
       return () => {
         ctx.removeEventListener(CastContextEventType.CAST_STATE_CHANGED, onCastState)
@@ -68,6 +72,7 @@ export function useChromecast() {
         pc.removeEventListener(RemotePlayerEventType.IS_PAUSED_CHANGED, onPaused)
         pc.removeEventListener(RemotePlayerEventType.CURRENT_TIME_CHANGED, onTime)
         pc.removeEventListener(RemotePlayerEventType.DURATION_CHANGED, onDuration)
+        pc.removeEventListener(RemotePlayerEventType.PLAYER_STATE_CHANGED, onPlayerState)
       }
     }
 
@@ -87,17 +92,22 @@ export function useChromecast() {
 
   const requestSession = useCallback(() => {
     if (!window.cast?.framework) return
-    cast.framework.CastContext.getInstance().requestSession().catch(() => {})
+    cast.framework.CastContext.getInstance().requestSession().catch(err => {
+      // 'cancel' is the user closing the device picker.
+      const code = typeof err === 'string' ? err : err?.code
+      if (code !== 'cancel') pushEvent('cast_error', { stage: 'request_session', code })
+    })
   }, [])
 
   const endSession = useCallback(() => {
     cast.framework.CastContext.getInstance().getCurrentSession()?.endSession(true)
   }, [])
 
+  // Resolves true once the receiver accepted the media, false otherwise.
   const loadMedia = useCallback(async (url, metadata = {}, startAt = 0, rate = 1) => {
-    if (!window.cast?.framework) return
+    if (!window.cast?.framework) return false
     const session = cast.framework.CastContext.getInstance().getCurrentSession()
-    if (!session) return
+    if (!session) return false
 
     const mediaInfo = new chrome.cast.media.MediaInfo(url, metadata.contentType || 'audio/mpeg')
     mediaInfo.streamType = chrome.cast.media.StreamType.BUFFERED
@@ -114,8 +124,11 @@ export function useChromecast() {
 
     try {
       await session.loadMedia(request)
+      return true
     } catch (err) {
       console.error('Cast loadMedia error:', err)
+      pushEvent('cast_error', { stage: 'load_media', code: typeof err === 'string' ? err : err?.code, description: err?.description })
+      return false
     }
   }, [])
 
@@ -131,7 +144,7 @@ export function useChromecast() {
   }, [])
 
   return {
-    isAvailable, isConnected, isPaused, currentTime, duration, deviceName,
+    isAvailable, isConnected, isPaused, isBuffering, currentTime, duration, deviceName,
     requestSession, endSession, loadMedia, playOrPause, seek,
   }
 }

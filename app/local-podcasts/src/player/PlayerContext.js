@@ -5,6 +5,7 @@ import {
   positionKey, startedKey,
 } from '../lib/storage'
 import { imageUrl, episodeLength } from '../lib/format'
+import { pushEvent, pushMeasurement, MEDIA_ERROR_NAMES } from '../lib/telemetry'
 
 // Player state is split in two contexts: PlayerContext changes rarely
 // (episode, queue, settings) while TimeContext ticks several times a second
@@ -20,6 +21,17 @@ const SAVE_INTERVAL_MS = 5000
 const FINISHED_THRESHOLD_SEC = 20
 const HISTORY_LIMIT = 24
 const PROGRESS_LIMIT = 600
+// Telemetry: buffering shorter than this isn't reported as a stall, and
+// buffering that starts within SEEK_STALL_WINDOW_MS of a seek/ad skip is
+// classed as "seek" rather than "midstream".
+const STALL_MIN_MS = 500
+const SEEK_STALL_WINDOW_MS = 2000
+
+const now = () => performance.now()
+const freshPerf = () => ({
+  startT0: null, startStallFrom: null, startPlayer: 'local', played: false,
+  waitStart: null, waitKind: null, waitPlayer: 'local', lastSeekAt: 0,
+})
 
 export function streamUrl(podcastId, episodeId) {
   return `/podcasts/${podcastId}/episodes/${episodeId}/stream`
@@ -102,6 +114,13 @@ export function PlayerProvider({ children }) {
   // (re)downloads an episode).
   const wantPlayRef = useRef(false)
   const retryRef = useRef({ count: 0, timer: null })
+  // Playback telemetry for the loaded episode:
+  //   startT0        user asked for audio that hasn't started yet (stream_startup)
+  //   startStallFrom same, but reset when a pending startup is reported as "ongoing"
+  //   played         audio has played at least once since load
+  //   waitStart/Kind a stall in progress after playback had started
+  //   lastSeekAt     last seek/ad skip, to class the stalls it causes as "seek"
+  const perfRef = useRef(freshPerf())
   const lastSaveRef = useRef(0)
   // Last position/duration reported by the <audio> element. Browsers reset
   // the element during page unload (before pagehide), so saves at that point
@@ -123,6 +142,93 @@ export function PlayerProvider({ children }) {
     setToastState({ message, id: Date.now() })
     toastTimer.current = setTimeout(() => setToastState(null), 2600)
   }, [])
+
+  // ---- playback telemetry ----------------------------------------------
+  const episodeAttrs = () => {
+    const cur = currentRef.current
+    return cur ? { podcast_id: cur.podcast.id, episode_id: cur.episode.id } : {}
+  }
+
+  const beginStartup = useCallback((player) => {
+    const p = perfRef.current
+    if (p.startT0 !== null) return
+    p.startT0 = p.startStallFrom = now()
+    p.startPlayer = player
+  }, [])
+
+  // Startup failed for a reason reported elsewhere (or was blocked by the
+  // browser's autoplay policy): stop timing without reporting a stall.
+  const cancelStartup = useCallback(() => {
+    perfRef.current.startT0 = perfRef.current.startStallFrom = null
+  }, [])
+
+  const completeStartup = useCallback(() => {
+    const p = perfRef.current
+    p.played = true
+    if (p.startT0 === null) return
+    pushMeasurement('stream_startup', { duration_ms: now() - p.startT0 }, {
+      player: p.startPlayer, retries: retryRef.current.count, resumed: lastKnownRef.current.t > 0, ...episodeAttrs(),
+    })
+    p.startT0 = p.startStallFrom = null
+  }, [])
+
+  const beginStall = useCallback((player) => {
+    const p = perfRef.current
+    if (!p.played || !wantPlayRef.current || p.waitStart !== null) return
+    p.waitStart = now()
+    p.waitKind = now() - p.lastSeekAt < SEEK_STALL_WINDOW_MS ? 'seek' : 'midstream'
+    p.waitPlayer = player
+  }, [])
+
+  // Reports the stall in progress (and a pending startup, unless it
+  // recovered: successful starts are reported by completeStartup).
+  //   recovered  audio resumed
+  //   abandoned  user paused / switched episode, or playback gave up
+  //   ongoing    page hidden mid-stall; timing restarts so the rest is
+  //              reported separately (Faro only flushes on visibilitychange)
+  const endStall = useCallback((outcome) => {
+    const p = perfRef.current
+    const t = now()
+    if (p.waitStart !== null) {
+      const ms = t - p.waitStart
+      if (ms >= STALL_MIN_MS) {
+        pushEvent('playback_stall', {
+          kind: p.waitKind, outcome, player: p.waitPlayer, duration_ms: ms,
+          position: lastKnownRef.current.t, ...episodeAttrs(),
+        })
+      }
+      p.waitStart = outcome === 'ongoing' ? t : null
+    }
+    if (p.startStallFrom !== null && outcome !== 'recovered') {
+      const ms = t - p.startStallFrom
+      if (ms >= STALL_MIN_MS) {
+        pushEvent('playback_stall', {
+          kind: 'startup', outcome, player: p.startPlayer, duration_ms: ms,
+          retries: retryRef.current.count, ...episodeAttrs(),
+        })
+      }
+      if (outcome === 'ongoing') p.startStallFrom = t
+      else p.startT0 = p.startStallFrom = null
+    }
+  }, [])
+
+  // Local seeks are marked from the <audio> 'seeking' event; Cast seeks
+  // are marked where they're issued.
+  const markSeek = useCallback(() => { perfRef.current.lastSeekAt = now() }, [])
+
+  // audio.play() with its rejection classified: AbortError (superseded by a
+  // new src) and NotSupportedError (the stream errored; stream_error covers
+  // it) are expected; NotAllowedError means autoplay was blocked and playback
+  // waits for a tap, so it isn't counted as startup time.
+  const playAudio = useCallback((audio) => {
+    const p = audio.play()
+    if (!p?.catch) return
+    p.catch(err => {
+      if (err?.name === 'AbortError' || err?.name === 'NotSupportedError') return
+      if (err?.name === 'NotAllowedError') { cancelStartup(); return }
+      pushEvent('play_rejected', { name: err?.name, message: err?.message, ...episodeAttrs() })
+    })
+  }, [cancelStartup])
 
   // ---- progress persistence -------------------------------------------
   const updateProgress = useCallback((episodeId, podcastId, position, duration, done = null) => {
@@ -180,6 +286,8 @@ export function PlayerProvider({ children }) {
     // Save the outgoing episode's position — only if something was actually
     // loaded (on startup the restored session has no audio yet).
     if (currentRef.current && (audio?.src || castRef.current.isConnected)) savePosition(true)
+    endStall('abandoned')
+    perfRef.current = freshPerf()
 
     const entry = { podcast, episode }
     currentRef.current = entry
@@ -203,12 +311,14 @@ export function PlayerProvider({ children }) {
 
     const c = castRef.current
     if (c.isConnected) {
+      if (autoplay) beginStartup('cast')
       c.loadMedia(absoluteUrl(streamUrl(podcast.id, episode.id)), castMeta(podcast, episode), start, r)
+        .then(ok => { if (!ok) cancelStartup() })
     } else if (audio) {
       audio.src = streamUrl(podcast.id, episode.id)
       audio.defaultPlaybackRate = r
       audio.playbackRate = r
-      if (autoplay) audio.play().catch(() => {})
+      if (autoplay) { beginStartup('local'); playAudio(audio) }
     }
 
     if (startAt === null) getClientInfo(positionKey(podcast.id, episode.id)).then(t => {
@@ -227,7 +337,7 @@ export function PlayerProvider({ children }) {
       recordStarted(podcast.id, episode.id)
       pushHistory(podcast, episode)
     }
-  }, [savePosition, pushHistory])
+  }, [savePosition, pushHistory, endStall, beginStartup, cancelStartup, playAudio])
 
   // Restore the last session's episode (paused) on first mount.
   useEffect(() => {
@@ -268,17 +378,22 @@ export function PlayerProvider({ children }) {
     const c = castRef.current
     if (c.isConnected) { if (c.isPaused) c.playOrPause(); return }
     wantPlayRef.current = true
-    audioRef.current?.play().catch(() => {})
+    const audio = audioRef.current
+    if (audio) {
+      if (!perfRef.current.played) beginStartup('local')
+      playAudio(audio)
+    }
     const cur = currentRef.current
     if (cur) { recordStarted(cur.podcast.id, cur.episode.id); pushHistory(cur.podcast, cur.episode) }
-  }, [pushHistory])
+  }, [pushHistory, beginStartup, playAudio])
 
   const pause = useCallback(() => {
+    endStall('abandoned')
     const c = castRef.current
     if (c.isConnected) { if (!c.isPaused) c.playOrPause(); return }
     wantPlayRef.current = false
     audioRef.current?.pause()
-  }, [])
+  }, [endStall])
 
   const togglePlay = useCallback(() => {
     const c = castRef.current
@@ -286,18 +401,18 @@ export function PlayerProvider({ children }) {
     const audio = audioRef.current
     if (!audio) return
     if (audio.paused) play()
-    else { wantPlayRef.current = false; audio.pause() }
-  }, [play])
+    else { endStall('abandoned'); wantPlayRef.current = false; audio.pause() }
+  }, [play, endStall])
 
   const seek = useCallback((seconds) => {
     const c = castRef.current
-    if (c.isConnected) { c.seek(seconds); return }
+    if (c.isConnected) { markSeek(); c.seek(seconds); return }
     const audio = audioRef.current
     if (!audio) return
     const d = audio.duration || Infinity
     audio.currentTime = Math.max(0, Math.min(seconds, d - 0.5))
     setTime(t => ({ ...t, currentTime: audio.currentTime }))
-  }, [])
+  }, [markSeek])
 
   const skip = useCallback((delta) => {
     const c = castRef.current
@@ -422,8 +537,11 @@ export function PlayerProvider({ children }) {
     }
     const onPlay = () => setPaused(false)
     const onPause = () => { setPaused(true); savePosition(true) }
-    const onWaiting = () => setBuffering(true)
+    const onWaiting = () => { setBuffering(true); beginStall('local') }
     const onPlaying = () => setBuffering(false)
+    // Only 'playing' (not 'canplay', which also fires while paused) means
+    // audio is actually coming out.
+    const onPlayingTelemetry = () => { completeStartup(); endStall('recovered') }
     const onEnded = () => {
       const cur = currentRef.current
       if (cur) updateProgress(cur.episode.id, cur.podcast.id, audio.duration, audio.duration, true)
@@ -442,11 +560,23 @@ export function PlayerProvider({ children }) {
     audio.addEventListener('waiting', onWaiting)
     audio.addEventListener('playing', onPlaying)
     audio.addEventListener('canplay', onPlaying)
+    audio.addEventListener('playing', onPlayingTelemetry)
+    // Every local seek (scrubber, skip, ad skip, resume) fires 'seeking'.
+    audio.addEventListener('seeking', markSeek)
     const onError = () => {
       if (!currentRef.current || !audio.src) return
       setBuffering(false)
       const retry = retryRef.current
+      const code = audio.error?.code
+      const errAttrs = {
+        code, error: MEDIA_ERROR_NAMES[code] || 'unknown', message: audio.error?.message?.slice(0, 300),
+        retry: retry.count, network_state: audio.networkState, ready_state: audio.readyState,
+        position: lastKnownRef.current.t, played: perfRef.current.played, ...episodeAttrs(),
+      }
+      pushEvent('stream_error', errAttrs)
       if (retry.count >= 12) {
+        pushEvent('playback_failed', errAttrs)
+        endStall('abandoned')
         toast('Couldn’t load this episode')
         return
       }
@@ -457,7 +587,7 @@ export function PlayerProvider({ children }) {
         const t = audio.currentTime
         audio.load()
         if (t) pendingSeekRef.current = t
-        if (wantPlayRef.current) audio.play().catch(() => {})
+        if (wantPlayRef.current) playAudio(audio)
       }, 5000)
     }
 
@@ -472,9 +602,11 @@ export function PlayerProvider({ children }) {
       audio.removeEventListener('waiting', onWaiting)
       audio.removeEventListener('playing', onPlaying)
       audio.removeEventListener('canplay', onPlaying)
+      audio.removeEventListener('playing', onPlayingTelemetry)
+      audio.removeEventListener('seeking', markSeek)
       audio.removeEventListener('ended', onEnded)
     }
-  }, [savePosition, updateProgress, playNext, toast])
+  }, [savePosition, updateProgress, playNext, toast, beginStall, completeStartup, endStall, playAudio, markSeek])
 
   // ---- Chromecast hand-off --------------------------------------------
   const wasConnected = useRef(false)
@@ -485,8 +617,12 @@ export function PlayerProvider({ children }) {
       wasConnected.current = true
       if (cur && audio) {
         const start = audio.currentTime || 0
+        endStall('abandoned')
         audio.pause()
+        perfRef.current.startT0 = null
+        beginStartup('cast')
         cast.loadMedia(absoluteUrl(streamUrl(cur.podcast.id, cur.episode.id)), castMeta(cur.podcast, cur.episode), start, rate)
+          .then(ok => { if (!ok) cancelStartup() })
       }
     } else if (!cast.isConnected && wasConnected.current) {
       wasConnected.current = false
@@ -498,14 +634,23 @@ export function PlayerProvider({ children }) {
   // Cast ad-skip and position saving, mirroring the local audio handlers.
   useEffect(() => {
     if (!cast.isConnected || cast.isPaused) return
+    if (perfRef.current.startT0 !== null && perfRef.current.startPlayer === 'cast' && cast.currentTime > 0) completeStartup()
     const t = cast.currentTime
     if (adSkip) {
       const range = adRanges.find(r => t >= r.start && t < r.end - 0.5)
-      if (range) { cast.seek(range.end); toast('Skipped ad') }
+      if (range) { markSeek(); cast.seek(range.end); toast('Skipped ad') }
     }
     savePosition()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cast.currentTime])
+
+  // Cast buffering (the receiver's BUFFERING player state) as stalls.
+  useEffect(() => {
+    if (!cast.isConnected) return
+    if (cast.isBuffering) beginStall('cast')
+    else endStall('recovered')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cast.isBuffering, cast.isConnected])
 
   // ---- Media Session (lock screen / hardware keys) ---------------------
   useEffect(() => {
@@ -547,7 +692,13 @@ export function PlayerProvider({ children }) {
 
   // Flush the position when the tab is hidden, closed or reloaded.
   useEffect(() => {
-    const onVis = () => { if (document.visibilityState === 'hidden') savePosition(true) }
+    const onVis = () => {
+      if (document.visibilityState !== 'hidden') return
+      savePosition(true)
+      // Report a stall in progress now: Faro flushes on visibilitychange,
+      // and nothing queued at pagehide would be sent.
+      endStall('ongoing')
+    }
     const onHide = () => savePosition(true)
     document.addEventListener('visibilitychange', onVis)
     window.addEventListener('pagehide', onHide)
@@ -555,7 +706,7 @@ export function PlayerProvider({ children }) {
       document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('pagehide', onHide)
     }
-  }, [savePosition])
+  }, [savePosition, endStall])
 
   const isPlaying = cast.isConnected ? !cast.isPaused : !paused
   const timeValue = useMemo(() => (cast.isConnected

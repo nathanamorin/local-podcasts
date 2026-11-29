@@ -20,7 +20,7 @@ import (
 var build = "develop"
 
 type appConfig struct {
-	FileHome       string `conf:"default:/data,help:directory for podcast audio files and images"`
+	FileHome string `conf:"default:/data,help:directory for podcast audio files and images"`
 	// Explicit env name: conf's default camelCase->SCREAMING_SNAKE_CASE
 	// derivation doesn't split consecutive capitals, so "DBDSN" would
 	// otherwise become LOCAL_PODCASTS_DBDSN rather than the documented/
@@ -29,6 +29,8 @@ type appConfig struct {
 	Addr           string `conf:"default::8080,help:listen address for the public HTTP server"`
 	InternalAddr   string `conf:"default::8081,help:listen address for the internal worker job API"`
 	DBMaxOpenConns int    `conf:"default:20,help:max concurrent connections in the Postgres connection pool (see podcast.InitDB)"`
+	// Explicit env name for the same reason as DBDSN.
+	FaroCollectorURL string `conf:"env:FARO_COLLECTOR_URL,help:Grafana Faro collector (e.g. Alloy faro.receiver http://<svc>:12347/collect) that browser telemetry from /client-telemetry is forwarded to; empty = record metrics only"`
 }
 
 // @title           local-podcasts API
@@ -86,6 +88,7 @@ func main() {
 	e := echo.New()
 
 	h := handlers.New(podcastConfig, &pw, db)
+	h.SetTelemetryCollector(cfg.FaroCollectorURL)
 	h.Register(e)
 
 	// The internal worker job API is served on a separate port/listener so

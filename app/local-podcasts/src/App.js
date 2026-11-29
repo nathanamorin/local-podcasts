@@ -8,6 +8,7 @@ import { Show } from './pages/Show'
 import { Episode } from './pages/Episode'
 import { UpNextPage, AddPodcast, Account, NotFound } from './pages/misc'
 import { useEffect, useRef } from 'react'
+import { setView } from './lib/telemetry'
 
 function ScrollToTop() {
   const { pathname } = useLocation()
@@ -19,6 +20,13 @@ function ScrollToTop() {
   return null
 }
 
+// Tags telemetry with the current route ("library", "show", "episode", ...).
+function ViewTracker() {
+  const { pathname } = useLocation()
+  useEffect(() => { setView(pathname) }, [pathname])
+  return null
+}
+
 function Shell() {
   const { queueOpen } = usePlayer()
   return (
@@ -26,6 +34,7 @@ function Shell() {
       <Sidebar />
       <main className="main" id="main">
         <ScrollToTop />
+        <ViewTracker />
         <Routes>
           <Route path="/" element={<Library />} />
           <Route path="/up-next" element={<UpNextPage />} />
