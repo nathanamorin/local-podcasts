@@ -94,8 +94,15 @@ type Podcast struct {
 	// episode IDs were already known (as opposed to newly discovered in this
 	// RSS sync). Update uses it to avoid blindly overwriting the download
 	// pipeline's own fields (AudioFile/RSSAudioURL/Length) for episodes that
-	// already existed - see saveEpisode's doc comment for why.
+	// already existed - see episodeFeedSyncColumns' doc comment for why.
 	preExistingEpisodeIDs map[string]struct{}
+
+	// feedChangedEpisodeIDs records which pre-existing episodes syncNewData
+	// actually changed (today only ReadOrder can change for an existing
+	// episode). When non-nil, saveEpisodesFromFeed skips writing existing
+	// episodes not in this set - otherwise every sync would UPDATE every
+	// episode row of every podcast even when the feed hasn't changed.
+	feedChangedEpisodeIDs map[string]struct{}
 }
 
 type Config struct {
@@ -106,8 +113,6 @@ type PodcastWatcher struct {
 	podcastsToUpdate     chan Podcast
 	currentDownloads     map[string]int
 	currentDownloadsLock sync.RWMutex
-	podcastsCache        []Podcast
-	podcastsCacheLock    sync.RWMutex
 	config               Config
 	db                   *gorm.DB
 }
@@ -119,8 +124,6 @@ func NewPodcastWatcher(config Config, db *gorm.DB) PodcastWatcher {
 		podcastsToUpdate:     make(chan Podcast, 500),
 		currentDownloads:     make(map[string]int),
 		currentDownloadsLock: sync.RWMutex{},
-		podcastsCache:        make([]Podcast, 0),
-		podcastsCacheLock:    sync.RWMutex{},
 		config:               config,
 		db:                   db,
 	}
@@ -159,14 +162,17 @@ func (pw *PodcastWatcher) Run(config Config) {
 						klog.Infof("already updating podcast (%s), skipping", podcastToUpdate.Name)
 						return
 					}
-					err := podcastToUpdate.Update(config, pw.db)
+					// Always sync from a fresh DB load rather than whatever
+					// snapshot was enqueued: callers enqueue metadata-only
+					// rows, and a private copy means Update's in-place
+					// episode mutations can't race with anything else.
+					fresh, err := pw.loadPodcastForUpdate(podcastToUpdate.Id)
 					if err != nil {
-						klog.Errorf("error updating podcast (%s): %s", podcastToUpdate.Name, err)
+						klog.Errorf("error loading podcast (%s) for update: %s", podcastToUpdate.Name, err)
+						return
 					}
-
-					_, err = pw.RefreshPodcastMetadataCache()
-					if err != nil {
-						klog.Errorf("error refreshing podcast cache (%s): %s", podcastToUpdate.Name, err)
+					if err := fresh.Update(config, pw.db); err != nil {
+						klog.Errorf("error updating podcast (%s): %s", podcastToUpdate.Name, err)
 					}
 				}()
 			}
@@ -180,12 +186,6 @@ func (pw *PodcastWatcher) Stop() {
 
 func (pw *PodcastWatcher) QueueEmpty() bool {
 	return len(pw.podcastsToUpdate) == 0
-}
-
-func (pw *PodcastWatcher) InvalidateCache() {
-	pw.podcastsCacheLock.Lock()
-	defer pw.podcastsCacheLock.Unlock()
-	pw.podcastsCache = make([]Podcast, 0)
 }
 
 // RequeueEpisodeDownload resets the episode's local AudioFile back to its
@@ -206,7 +206,7 @@ func (pw *PodcastWatcher) RequeueEpisodeDownload(podcastID, episodeID string) er
 		return fmt.Errorf("reset episode %s audio file: %w", episodeID, err)
 	}
 
-	p, err := pw.GetPodcast(podcastID)
+	p, err := pw.GetPodcastMetadata(podcastID)
 	if err != nil {
 		return fmt.Errorf("get podcast %s for requeue: %w", podcastID, err)
 	}
@@ -221,32 +221,100 @@ func (pw *PodcastWatcher) EnqueuePodcast(podcast Podcast) {
 	pw.podcastsToUpdate <- podcast
 }
 
+// GetPodcast loads a podcast with its *entire* episode list, sorted
+// newest-first. This is expensive for podcasts with thousands of episodes -
+// request handlers should use GetPodcastMetadata / ListEpisodesPage /
+// GetEpisode instead.
 func (pw *PodcastWatcher) GetPodcast(id string) (*Podcast, error) {
-	podcast := NewPodcastObj()
-
-	result := pw.db.Preload("Episodes").Where("id = ?", id).First(&podcast)
-	if result.Error != nil {
-		return nil, result.Error
+	podcast, err := pw.loadPodcastForUpdate(id)
+	if err != nil {
+		return nil, err
 	}
 
-	podcast.fillEpisodeMap()
-
-	// Sort by publish date & read order
-	sort.Slice(podcast.Episodes, func(i, j int) bool {
-		if podcast.Episodes[i].PublishTimestamp == podcast.Episodes[j].PublishTimestamp {
-			return podcast.Episodes[i].ReadOrder > podcast.Episodes[j].ReadOrder
-		}
-
-		return podcast.Episodes[i].PublishTimestamp > podcast.Episodes[j].PublishTimestamp
-	})
+	sortEpisodesNewestFirst(podcast.Episodes)
 
 	if len(podcast.Episodes) <= 0 {
 		return nil, fmt.Errorf("podcast with 0 episodes")
 	}
 	podcast.LatestEpisode = podcast.Episodes[0]
 
-	return &podcast, nil
+	return podcast, nil
+}
 
+// loadPodcastForUpdate loads a podcast with its full episode list and
+// episodesMap populated - the starting state Update/syncNewData expect.
+// Unlike GetPodcast it accepts podcasts with zero episodes, so a feed that
+// is temporarily empty still gets re-synced.
+func (pw *PodcastWatcher) loadPodcastForUpdate(id string) (*Podcast, error) {
+	podcast := NewPodcastObj()
+	if err := pw.db.Preload("Episodes").Where("id = ?", id).First(&podcast).Error; err != nil {
+		return nil, err
+	}
+	podcast.fillEpisodeMap()
+	return &podcast, nil
+}
+
+// sortEpisodesNewestFirst orders episodes by publish date, then feed read
+// order - the same ordering ListEpisodesPage applies in SQL.
+func sortEpisodesNewestFirst(episodes []*Episode) {
+	sort.SliceStable(episodes, func(i, j int) bool {
+		if episodes[i].PublishTimestamp == episodes[j].PublishTimestamp {
+			return episodes[i].ReadOrder > episodes[j].ReadOrder
+		}
+		return episodes[i].PublishTimestamp > episodes[j].PublishTimestamp
+	})
+}
+
+// GetPodcastMetadata fetches a single podcast row plus its latest episode,
+// without loading the podcast's full episode list.
+func (pw *PodcastWatcher) GetPodcastMetadata(id string) (*Podcast, error) {
+	podcasts := make([]Podcast, 0, 1)
+	if err := pw.db.Where("id = ?", id).Limit(1).Find(&podcasts).Error; err != nil {
+		return nil, err
+	}
+	if len(podcasts) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if err := pw.attachLatestEpisodes(podcasts); err != nil {
+		return nil, err
+	}
+	return &podcasts[0], nil
+}
+
+// attachLatestEpisodes sets LatestEpisode on each podcast with one query
+// that reads only the newest episode per podcast (a backward index scan on
+// idx_episodes_podcast_publish), never the full episode lists.
+func (pw *PodcastWatcher) attachLatestEpisodes(podcasts []Podcast) error {
+	if len(podcasts) == 0 {
+		return nil
+	}
+	ids := make([]string, len(podcasts))
+	for i := range podcasts {
+		ids[i] = podcasts[i].Id
+	}
+
+	var latest []*Episode
+	err := pw.db.Raw(`
+		SELECT e.* FROM podcasts p
+		CROSS JOIN LATERAL (
+			SELECT * FROM episodes
+			WHERE episodes.podcast_id = p.id
+			ORDER BY publish_timestamp DESC, read_order DESC
+			LIMIT 1
+		) e
+		WHERE p.id IN ?`, ids).Scan(&latest).Error
+	if err != nil {
+		return err
+	}
+
+	byPodcast := make(map[string]*Episode, len(latest))
+	for _, ep := range latest {
+		byPodcast[ep.PodcastID] = ep
+	}
+	for i := range podcasts {
+		podcasts[i].LatestEpisode = byPodcast[podcasts[i].Id]
+	}
+	return nil
 }
 
 // DefaultEpisodePageSize and MaxEpisodePageSize bound the page_size accepted
@@ -272,7 +340,7 @@ func (pw *PodcastWatcher) GetEpisode(podcastID, episodeID string) (*Episode, err
 }
 
 // ListEpisodesPage returns a single page of a podcast's episodes, sorted
-// newest-first (matching GetPodcast/RefreshPodcastMetadataCache's
+// newest-first (matching GetPodcast/sortEpisodesNewestFirst's
 // ordering), along with the total episode count for that podcast. Unlike
 // GetPodcast, this queries the database directly (ordering/pagination done
 // in SQL) rather than loading every episode into memory, since some
@@ -306,57 +374,76 @@ func (pw *PodcastWatcher) ListEpisodesPage(podcastID string, page, pageSize int)
 	return episodes, total, nil
 }
 
-func (pw *PodcastWatcher) ListPodcasts() ([]Podcast, error) {
-	pw.podcastsCacheLock.RLock()
-	if len(pw.podcastsCache) > 0 {
-		podcasts := make([]Podcast, len(pw.podcastsCache))
-		copy(podcasts, pw.podcastsCache)
-		pw.podcastsCacheLock.RUnlock()
-		return podcasts, nil
+// ListPodcastsPage returns one page of podcasts (metadata + LatestEpisode,
+// no episode lists), ordered newest-episode-first with episode-less
+// podcasts last, plus the total podcast count. Ordering and pagination are
+// done in SQL, so this never loads full episode lists.
+func (pw *PodcastWatcher) ListPodcastsPage(page, pageSize int) ([]Podcast, int64, error) {
+	if page < 1 {
+		page = 1
 	}
-	pw.podcastsCacheLock.RUnlock()
+	if pageSize < 1 {
+		pageSize = 1
+	}
 
-	podcasts, err := pw.RefreshPodcastMetadataCache()
+	var total int64
+	if err := pw.db.Model(&Podcast{}).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	podcasts := make([]Podcast, 0, pageSize)
+	err := pw.db.Raw(`
+		SELECT p.* FROM podcasts p
+		LEFT JOIN LATERAL (
+			SELECT max(publish_timestamp) AS latest
+			FROM episodes WHERE episodes.podcast_id = p.id
+		) l ON true
+		ORDER BY l.latest DESC NULLS LAST, p.id
+		LIMIT ? OFFSET ?`, pageSize, (page-1)*pageSize).Scan(&podcasts).Error
 	if err != nil {
+		return nil, 0, err
+	}
+
+	if err := pw.attachLatestEpisodes(podcasts); err != nil {
+		return nil, 0, err
+	}
+	return podcasts, total, nil
+}
+
+// ListPodcastRows returns every podcast's metadata row (no episodes, no
+// LatestEpisode) - enough to enqueue them for an RSS sync, since the update
+// worker reloads each podcast's episodes itself (see Run).
+func (pw *PodcastWatcher) ListPodcastRows() ([]Podcast, error) {
+	var podcasts []Podcast
+	if err := pw.db.Order("id").Find(&podcasts).Error; err != nil {
 		return nil, err
 	}
-
 	return podcasts, nil
 }
 
-func (pw *PodcastWatcher) RefreshPodcastMetadataCache() ([]Podcast, error) {
-	pw.podcastsCacheLock.Lock()
-	defer pw.podcastsCacheLock.Unlock()
-
+// ListPodcastsWithEpisodes loads every podcast with its full episode list
+// (each sorted newest-first), podcasts ordered newest-episode-first. This
+// reads every episode row and is only meant for the aggregate RSS feed.
+func (pw *PodcastWatcher) ListPodcastsWithEpisodes() ([]Podcast, error) {
 	var podcasts []Podcast
-	result := pw.db.Preload("Episodes").Find(&podcasts)
-	if result.Error != nil {
-		return nil, result.Error
+	if err := pw.db.Preload("Episodes").Find(&podcasts).Error; err != nil {
+		return nil, err
 	}
 
 	for idx := range podcasts {
-		podcasts[idx].fillEpisodeMap()
-
-		sort.Slice(podcasts[idx].Episodes, func(i, j int) bool {
-			if podcasts[idx].Episodes[i].PublishTimestamp == podcasts[idx].Episodes[j].PublishTimestamp {
-				return podcasts[idx].Episodes[i].ReadOrder > podcasts[idx].Episodes[j].ReadOrder
-			}
-			return podcasts[idx].Episodes[i].PublishTimestamp > podcasts[idx].Episodes[j].PublishTimestamp
-		})
-
+		sortEpisodesNewestFirst(podcasts[idx].Episodes)
 		if len(podcasts[idx].Episodes) > 0 {
 			podcasts[idx].LatestEpisode = podcasts[idx].Episodes[0]
 		}
 	}
 
-	sort.Slice(podcasts, func(i, j int) bool {
-		if podcasts[i].LatestEpisode == nil || podcasts[j].LatestEpisode == nil {
-			return false
+	sort.SliceStable(podcasts, func(i, j int) bool {
+		li, lj := podcasts[i].LatestEpisode, podcasts[j].LatestEpisode
+		if li == nil || lj == nil {
+			return li != nil && lj == nil
 		}
-		return podcasts[i].LatestEpisode.PublishTimestamp > podcasts[j].LatestEpisode.PublishTimestamp
+		return li.PublishTimestamp > lj.PublishTimestamp
 	})
-
-	pw.podcastsCache = podcasts
 
 	return podcasts, nil
 }
@@ -517,15 +604,6 @@ func GetEpisodeAudioFilePath(db *gorm.DB, config Config, podcastID, episodeID st
 	return filepath.Join(config.FileHome, podcastID, episode.AudioFile), nil
 }
 
-// EpisodeByID returns the episode with the given ID (populated via
-// fillEpisodeMap, e.g. by GetPodcast), and whether it was found. Used by the
-// internal job-claim API to look up an episode's remote URL / audio path
-// without requiring callers to know about the internal episodesMap.
-func (p *Podcast) EpisodeByID(episodeID string) (*Episode, bool) {
-	ep, ok := p.episodesMap[episodeID]
-	return ep, ok
-}
-
 func (p *Podcast) mergeNewInfo(newPodcast *Podcast) {
 	p.Name = newPodcast.Name
 	p.ImageFile = newPodcast.ImageFile
@@ -646,13 +724,13 @@ func (p *Podcast) syncNewData(feedData string) error {
 		p.preExistingEpisodeIDs[id] = struct{}{}
 	}
 
+	p.feedChangedEpisodeIDs = make(map[string]struct{})
 	for id, ep := range newPodcastInfo.episodesMap {
-		if _, exists := p.episodesMap[id]; !exists {
+		if existing, exists := p.episodesMap[id]; !exists {
 			p.episodesMap[id] = ep
-		} else {
-			if !p.DisableAutoUpdate {
-				p.episodesMap[id].ReadOrder = ep.ReadOrder
-			}
+		} else if !p.DisableAutoUpdate && existing.ReadOrder != ep.ReadOrder {
+			existing.ReadOrder = ep.ReadOrder
+			p.feedChangedEpisodeIDs[id] = struct{}{}
 		}
 	}
 
@@ -667,22 +745,6 @@ func (p *Podcast) syncNewData(feedData string) error {
 	klog.Infof("discovered %d new episodes of podcast %s", newNumPodcasts-currentNumPodcasts, p.Name)
 
 	return nil
-}
-
-// saveEpisode persists a single episode after RSS sync. Like
-// saveEpisodesFromFeed (used by SavePodcastMetadata just before this is
-// called per-episode in Update), existing episodes are restricted to
-// episodeFeedSyncColumns so a stale in-memory snapshot can never clobber a
-// concurrent download/requeue's AudioFile/RSSAudioURL/Length.
-func (p *Podcast) saveEpisode(ep *Episode, db *gorm.DB) error {
-	ep.PodcastID = p.Id
-	if _, existed := p.preExistingEpisodeIDs[ep.Id]; existed {
-		return db.Model(&Episode{}).
-			Where("podcast_id = ? AND id = ?", ep.PodcastID, ep.Id).
-			Select(episodeFeedSyncColumns).
-			Updates(ep).Error
-	}
-	return db.Save(ep).Error
 }
 
 func (p *Podcast) Update(config Config, db *gorm.DB) error {
@@ -703,8 +765,10 @@ func (p *Podcast) Update(config Config, db *gorm.DB) error {
 		return err
 	}
 
-	// Persist podcast + all episode metadata immediately (remote URLs) so the
-	// podcast is queryable before any audio files finish downloading.
+	// Persist podcast + new/changed episode metadata immediately (remote
+	// URLs) so the podcast is queryable before any audio files finish
+	// downloading. This is the only place episodes are written during a
+	// sync - the loop below just enqueues download jobs.
 	if err = p.SavePodcastMetadata(config, db); err != nil {
 		return fmt.Errorf("error saving metadata before episode sync: %s", err)
 	}
@@ -722,12 +786,6 @@ func (p *Podcast) Update(config Config, db *gorm.DB) error {
 
 			if err := p.SyncPodcastEpisode(db, ep); err != nil {
 				klog.Errorf("error syncing episode %s: %s", ep.Name, err)
-				return
-			}
-			// Save only this episode — avoids concurrent reads/writes on the
-			// shared Podcast struct that SavePodcastMetadata would cause.
-			if err := p.saveEpisode(ep, db); err != nil {
-				klog.Errorf("error saving episode %s: %s", ep.Name, err)
 			}
 		}(ep)
 	}
@@ -924,7 +982,8 @@ var episodeFeedSyncColumns = []string{"name", "description", "read_order", "publ
 
 // saveEpisodesFromFeed persists p.Episodes (set by syncNewData), splitting
 // brand-new episodes (safe to insert in full) from already-existing ones
-// (restricted to episodeFeedSyncColumns — see its doc comment).
+// (restricted to episodeFeedSyncColumns — see its doc comment, and skipped
+// entirely unless syncNewData saw them change — see feedChangedEpisodeIDs).
 func (p *Podcast) saveEpisodesFromFeed(db *gorm.DB) error {
 	var newEpisodes []*Episode
 	var existingEpisodes []*Episode
@@ -942,6 +1001,11 @@ func (p *Podcast) saveEpisodesFromFeed(db *gorm.DB) error {
 		}
 	}
 	for _, ep := range existingEpisodes {
+		if p.feedChangedEpisodeIDs != nil {
+			if _, changed := p.feedChangedEpisodeIDs[ep.Id]; !changed {
+				continue
+			}
+		}
 		if err := db.Model(&Episode{}).
 			Where("podcast_id = ? AND id = ?", ep.PodcastID, ep.Id).
 			Select(episodeFeedSyncColumns).
