@@ -354,6 +354,11 @@ func initWhisper(cfg workerConfig) (*bucky.Bucky, error) {
 		b, err := bucky.New(
 			model.WithModelPath(mp.ModelFiles[0]),
 			model.WithUseGPU(false), // CPU-only, matching the rest of this worker fleet
+			// One whisper state per worker goroutine so concurrent
+			// transcribe jobs never wait on Bucky's admission semaphore
+			// (default NSeqMax=1, QueueDepth=0, 3m AdmissionTimeout would
+			// fail the second job with "admission timeout").
+			model.WithNSeqMax(max(cfg.Concurrency, 1)),
 			model.WithLog(log),
 		)
 		if err != nil {
