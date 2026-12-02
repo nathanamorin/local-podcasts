@@ -8,14 +8,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// userHeader is the header Istio's ext_authz gating injects with the
-// authenticated Pocket ID username, once the request has passed the
-// pocket-id-sso AuthorizationPolicy at the Gateway (see
-// envoyExtAuthzHttp.headersToUpstreamOnAllow in
-// k8s-deployment/deployments/platform/istio/02-istiod.yaml and the gated
-// hosts list in deployments/networking/pocket-id-sso.yaml). Only hosts
-// actually gated behind that policy (currently
-// podcasts.internal.morinapps.com) are guaranteed to have it set.
+// userHeader is the header an SSO proxy in front of the app (e.g.
+// oauth2-proxy as an Istio/Envoy ext_authz provider, with Pocket ID or any
+// other OIDC provider) injects with the authenticated user's ID. It's only
+// guaranteed to be set when the app's hostname is actually routed through
+// that gate; the app does no authentication of its own.
 const userHeader = "X-Auth-Request-User"
 
 // anonymousUser is used when userHeader is absent - e.g. local

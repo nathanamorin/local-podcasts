@@ -52,7 +52,7 @@ RUN npm run build
 # above - the dlopen'd whisper.cpp shared library's glibc version
 # requirement must be satisfied by the runtime image's libc too. Both the
 # server and worker Deployments run this same image (see
-# k8s-deployment/deployments/apps/local-podcasts.yaml), differing only by
+# deployment/deployment.yaml), differing only by
 # command, so this affects both.
 FROM ubuntu:latest
 

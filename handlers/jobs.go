@@ -27,7 +27,7 @@ type claimJobsRequest struct {
 //
 // Worker pods have no filesystem access to the main app's audio storage at
 // all (it's backed by a ReadWriteOnce PVC mounted only by the main app
-// pod — see deployments/apps/local-podcasts.yaml in k8s-deployment) and no
+// pod — see deployment/deployment.yaml) and no
 // database access either. So all audio bytes move over HTTP:
 //   - download jobs: the worker fetches RSSAudioURL itself, then uploads the
 //     result to /internal/jobs/{id}/upload, which is what actually persists

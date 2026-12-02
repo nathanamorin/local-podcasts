@@ -8,11 +8,11 @@ import (
 )
 
 // UserFavorite records that a given user has starred/favorited a podcast.
-// UserID comes from the X-Auth-Request-User header injected by Istio's
-// ext_authz gating (see pocket-id-sso.yaml / oauth2-proxy in
-// k8s-deployment) - this is only meaningful for hosts actually gated
-// behind Pocket ID SSO, so it's treated as an opaque string here rather
-// than validated against any identity provider directly.
+// UserID comes from the X-Auth-Request-User header injected by the SSO
+// proxy in front of the app (e.g. oauth2-proxy via Istio ext_authz) - this
+// is only meaningful when the app is actually served behind such a gate,
+// so it's treated as an opaque string here rather than validated against
+// any identity provider directly.
 type UserFavorite struct {
 	ID        uint      `json:"-" gorm:"primaryKey;autoIncrement"`
 	UserID    string    `json:"user_id" gorm:"uniqueIndex:idx_user_favorites_user_podcast,priority:1"`

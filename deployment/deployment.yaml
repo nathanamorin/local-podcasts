@@ -150,7 +150,7 @@ metadata:
 spec:
   ingressClassName: nginx
   rules:
-    - host: "local-podcasts.nathanmorin.com"
+    - host: "podcasts.example.com"
       http:
         paths:
           - path: /
