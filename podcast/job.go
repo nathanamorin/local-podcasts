@@ -113,7 +113,14 @@ type Job struct {
 	// priority tier, jobs for newer episodes are claimed first, on the
 	// theory that a newly-released episode is more likely to be waiting on
 	// a listener than a months-old backlog episode being processed FIFO.
-	EpisodePublishedAt int64      `json:"episode_published_at" gorm:"index:idx_job_status_priority_published,priority:3,sort:desc"`
+	//
+	// NOT NULL matters: PostgreSQL sorts NULLs *first* under DESC, so a
+	// nullable column let every job with a NULL here (rows that predate the
+	// column) jump ahead of all correctly-dated jobs, in arbitrary order.
+	// InitDB converts legacy NULLs to 0 before AutoMigrate applies this
+	// constraint, and BackfillJobEpisodePublishedAt then fills in the real
+	// value from the episode.
+	EpisodePublishedAt int64      `json:"episode_published_at" gorm:"not null;default:0;index:idx_job_status_priority_published,priority:3,sort:desc"`
 	Attempts           int        `json:"attempts"`
 	ClaimedBy          string     `json:"claimed_by,omitempty"`
 	ClaimedAt          *time.Time `json:"claimed_at,omitempty"`
@@ -394,8 +401,9 @@ func BackfillJobPriorities(db *gorm.DB) error {
 }
 
 // BackfillJobEpisodePublishedAt sets EpisodePublishedAt on existing
-// non-terminal jobs that predate the column (which AutoMigrate defaults to
-// 0), by copying it from the referenced episode's PublishTimestamp. Jobs
+// non-terminal jobs that predate the column (left 0 - legacy NULLs are
+// converted to 0 by InitDB first), by copying it from the referenced
+// episode's PublishTimestamp. Jobs
 // stuck at 0 would otherwise sort last under ClaimJob's "newest episode
 // first" ordering, starving them behind every correctly-populated job.
 // Cheap and idempotent: run at startup.

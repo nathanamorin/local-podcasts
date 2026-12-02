@@ -475,3 +475,61 @@ func TestBackfillJobEpisodePublishedAt(t *testing.T) {
 	require.NoError(t, db.First(&job).Error)
 	assert.Equal(t, int64(1234), job.EpisodePublishedAt)
 }
+
+// TestInitDB_LegacyNullEpisodePublishedAt reproduces a production schema
+// where jobs.episode_published_at was nullable and jobs predating the
+// column held NULL. PostgreSQL sorts NULLs first under DESC, so those jobs
+// were claimed ahead of every correctly-dated one. Re-running InitDB must
+// make the column NOT NULL, backfill real dates from the episodes, and
+// restore newest-episode-first claiming.
+func TestInitDB_LegacyNullEpisodePublishedAt(t *testing.T) {
+	db, dsn := openTestDBWithDSN(t)
+
+	p := NewPodcastObj()
+	p.Id = "pod1"
+	p.Name = "Pod One"
+	p.Episodes = []*Episode{
+		{PodcastID: "pod1", Id: "old", PublishTimestamp: 1000},
+		{PodcastID: "pod1", Id: "new", PublishTimestamp: 3000},
+		{PodcastID: "pod1", Id: "mid", PublishTimestamp: 2000},
+	}
+	require.NoError(t, p.SavePodcastMetadata(Config{FileHome: t.TempDir()}, db))
+	for _, ep := range p.Episodes {
+		require.NoError(t, db.Save(ep).Error)
+	}
+	for _, id := range []string{"old", "new", "mid"} {
+		require.NoError(t, EnqueueTranscribeJob(db, "pod1", id, 0))
+	}
+
+	// Recreate the legacy column shape, with the "old" and "mid" jobs
+	// holding NULL and "new" correctly populated.
+	require.NoError(t, db.Exec(`ALTER TABLE jobs ALTER COLUMN episode_published_at DROP NOT NULL, ALTER COLUMN episode_published_at DROP DEFAULT`).Error)
+	require.NoError(t, db.Exec(`UPDATE jobs SET episode_published_at = NULL WHERE episode_id IN ('old', 'mid')`).Error)
+	require.NoError(t, db.Exec(`UPDATE jobs SET episode_published_at = 3000 WHERE episode_id = 'new'`).Error)
+
+	// Sanity check: under the legacy shape a NULL job is claimed first.
+	var first Job
+	require.NoError(t, db.Where("status = ?", JobStatusPending).Order("priority DESC, episode_published_at DESC").Take(&first).Error)
+	require.NotEqual(t, "new", first.EpisodeID)
+
+	db2, err := InitDB(dsn, 4)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if sqlDB, err := db2.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	var nullable string
+	require.NoError(t, db2.Raw(`SELECT is_nullable FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'jobs' AND column_name = 'episode_published_at'`).Scan(&nullable).Error)
+	assert.Equal(t, "NO", nullable)
+
+	var got []string
+	for i := 0; i < 3; i++ {
+		job, err := ClaimJob(db2, []JobType{JobTypeTranscribe}, "worker-1")
+		require.NoError(t, err)
+		require.NotNil(t, job)
+		got = append(got, job.EpisodeID)
+	}
+	assert.Equal(t, []string{"new", "mid", "old"}, got)
+}

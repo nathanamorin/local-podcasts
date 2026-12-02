@@ -9,6 +9,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"k8s.io/klog/v2"
 )
 
 // DefaultMaxOpenConns is the recommended maxOpenConns for InitDB when the
@@ -44,6 +45,22 @@ func InitDB(dsn string, maxOpenConns int) (*gorm.DB, error) {
 	sqlDB.SetMaxOpenConns(maxOpenConns)
 	sqlDB.SetMaxIdleConns(maxOpenConns)
 	sqlDB.SetConnMaxLifetime(time.Hour)
+
+	// jobs.episode_published_at was originally added as a nullable column
+	// with no default, so jobs predating it hold NULL - which PostgreSQL
+	// sorts first under ClaimJob's "episode_published_at DESC", letting
+	// them jump the whole queue. Zero them before AutoMigrate applies the
+	// column's NOT NULL DEFAULT 0 (which would otherwise fail on the NULLs);
+	// BackfillJobEpisodePublishedAt below then fills in real values.
+	if db.Migrator().HasColumn(&Job{}, "EpisodePublishedAt") {
+		res := db.Exec("UPDATE jobs SET episode_published_at = 0 WHERE episode_published_at IS NULL")
+		if res.Error != nil {
+			return nil, fmt.Errorf("zero null jobs.episode_published_at: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			klog.Infof("zeroed NULL episode_published_at on %d jobs", res.RowsAffected)
+		}
+	}
 
 	if err = db.AutoMigrate(&Podcast{}, &Episode{}, &Job{}, &EpisodeFingerprint{}, &AdSegment{}, &EpisodeTranscript{}, &UserFavorite{}); err != nil {
 		return nil, fmt.Errorf("automigrate: %w", err)

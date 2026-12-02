@@ -39,6 +39,15 @@ func testDatabaseDSN() string {
 // dropped on test cleanup.
 func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	db, _ := openTestDBWithDSN(t)
+	return db
+}
+
+// openTestDBWithDSN is openTestDB, also returning the schema-scoped DSN so a
+// test can re-run InitDB (i.e. the startup migrations) against the same
+// data.
+func openTestDBWithDSN(t *testing.T) (*gorm.DB, string) {
+	t.Helper()
 
 	schema := "test_" + strings.ReplaceAll(uuid.NewString(), "-", "_")
 	sep := "?"
@@ -66,7 +75,7 @@ func openTestDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	return db
+	return db, dsn
 }
 
 func mustParseRss(t *testing.T, data, url string) *Podcast {
