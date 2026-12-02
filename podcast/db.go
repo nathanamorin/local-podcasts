@@ -77,6 +77,20 @@ func InitDB(dsn string, maxOpenConns int) (*gorm.DB, error) {
 		}
 	}
 
+	// Unused single-column episode_fingerprints indexes (see
+	// EpisodeFingerprint). CONCURRENTLY so dropping them never blocks
+	// fingerprint inserts or ad-detection reads on the big table behind an
+	// exclusive lock; it can't run inside a transaction, and GORM's Exec
+	// doesn't open one.
+	for _, idx := range droppedFingerprintIndexes {
+		if db.Migrator().HasIndex(&EpisodeFingerprint{}, idx) {
+			if err := db.Exec(fmt.Sprintf("DROP INDEX CONCURRENTLY IF EXISTS %q", idx)).Error; err != nil {
+				return nil, fmt.Errorf("drop %s: %w", idx, err)
+			}
+			klog.Infof("dropped unused index %s", idx)
+		}
+	}
+
 	if err := BackfillJobPriorities(db); err != nil {
 		return nil, err
 	}
@@ -88,6 +102,17 @@ func InitDB(dsn string, maxOpenConns int) (*gorm.DB, error) {
 	registerQueryDurationCallbacks(db, "primary")
 
 	return db, nil
+}
+
+// droppedFingerprintIndexes are single-column episode_fingerprints indexes
+// that older versions of EpisodeFingerprint created. None is used by any
+// query (the composite podcast_episode/podcast_hash_bucket indexes cover
+// every lookup), but each made every insert slower.
+var droppedFingerprintIndexes = []string{
+	"idx_episode_fingerprints_hash",
+	"idx_episode_fingerprints_hash_bucket",
+	"idx_episode_fingerprints_episode_id",
+	"idx_episode_fingerprints_podcast_id",
 }
 
 // queryStartSetting is the key used to pass the operation's start time from

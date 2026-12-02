@@ -116,3 +116,33 @@ func TestInitDB_ConcurrentWriters(t *testing.T) {
 	require.NoError(t, db.Model(&Podcast{}).Count(&count).Error)
 	assert.Equal(t, int64(writers), count)
 }
+
+// TestInitDB_DropsUnusedFingerprintIndexes recreates the single-column
+// episode_fingerprints indexes older schemas had and checks that re-running
+// InitDB drops them while keeping the composite indexes queries rely on.
+func TestInitDB_DropsUnusedFingerprintIndexes(t *testing.T) {
+	db, dsn := openTestDBWithDSN(t)
+
+	for idx, col := range map[string]string{
+		"idx_episode_fingerprints_hash":        "hash",
+		"idx_episode_fingerprints_hash_bucket": "hash_bucket",
+		"idx_episode_fingerprints_episode_id":  "episode_id",
+		"idx_episode_fingerprints_podcast_id":  "podcast_id",
+	} {
+		require.NoError(t, db.Exec(fmt.Sprintf("CREATE INDEX %q ON episode_fingerprints (%s)", idx, col)).Error)
+	}
+
+	db2, err := InitDB(dsn, 4)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if sqlDB, err := db2.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+
+	for _, idx := range droppedFingerprintIndexes {
+		assert.False(t, db2.Migrator().HasIndex(&EpisodeFingerprint{}, idx), idx)
+	}
+	assert.True(t, db2.Migrator().HasIndex(&EpisodeFingerprint{}, "idx_episode_fingerprints_podcast_episode"))
+	assert.True(t, db2.Migrator().HasIndex(&EpisodeFingerprint{}, "idx_episode_fingerprints_podcast_hash_bucket"))
+}
