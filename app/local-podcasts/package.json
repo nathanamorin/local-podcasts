@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "dependencies": {
-    "@grafana/faro-web-sdk": "2.14.0",
+    "@grafana/faro-web-sdk": "2.18.0",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^5.17.0",
     "@testing-library/react": "^16.3.3",
